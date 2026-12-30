@@ -16,9 +16,12 @@ import dev.liquidglass.core.GlassBackdropLayout
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassIconType
 import dev.liquidglass.core.GlassIcons
+import dev.liquidglass.core.GlassMaterial
+import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
@@ -58,6 +61,7 @@ class GlassInput @JvmOverloads constructor(
     var onTextChanged: ((String) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val restDrawParams = MutableGlassDrawParams()
     private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val clearDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val dropSpring = SpringState(0f, 0f) // 0 = melted in, 1 = separated out
@@ -254,29 +258,72 @@ class GlassInput @JvmOverloads constructor(
         clearDrop[2] = clearR
         clearDrop[3] = clearR
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        renderer.drawMetaball(
-            canvas = canvas,
-            viewW = width.toFloat(),
-            viewH = height.toFloat(),
-            bodyCx = bodyCx,
-            bodyCy = cy,
-            bodyHx = bodyHx,
-            bodyHy = bodyHy,
-            bodyR = bodyHy,
-            drop1 = clearDrop,
-            drop2 = emptyDrop,
-            drop3 = emptyDrop,
-            smoothPx = dp(11f),
-            density = d,
-            surface = surface,
-            tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT,
-            tintMix = focusSpring.x * 0.06f,
-            pointerX = bodyCx,
-            pointerY = cy,
-            pointerStrength = focusSpring.x * 0.06f,
-            pair = pair
-        )
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        } else {
+            null
+        }
+        val effectiveSurface = surface
+        val useFastRestPath = !animating && (effectiveSurface == GlassSurface.FROSTED || effectiveSurface == GlassSurface.HYBRID)
+        if (useFastRestPath) {
+            fun drawRestCapsule(cx: Float, cy: Float, hx: Float, hy: Float, rad: Float) {
+                if (hx <= 0.5f || hy <= 0.5f) return
+                restDrawParams.viewWidth = width.toFloat()
+                restDrawParams.viewHeight = height.toFloat()
+                restDrawParams.centerX = cx
+                restDrawParams.centerY = cy
+                restDrawParams.halfW = hx
+                restDrawParams.halfH = hy
+                restDrawParams.stretchX = 1f
+                restDrawParams.stretchY = 1f
+                restDrawParams.cornerRadius = rad
+                restDrawParams.density = d
+                restDrawParams.surface = effectiveSurface
+                restDrawParams.material = GlassMaterial.CLEAR
+                restDrawParams.tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT
+                restDrawParams.tintMix = focusSpring.x * 0.06f
+                restDrawParams.setOptics(GlassOptics.forSurface(effectiveSurface))
+                restDrawParams.palette = p
+                restDrawParams.pointerX = bodyCx
+                restDrawParams.pointerY = cy
+                restDrawParams.pointerRadius = maxOf(hx, hy) * 1.4f
+                restDrawParams.pointerStrength = focusSpring.x * 0.06f
+                restDrawParams.lightMix = 0f
+                restDrawParams.shadowOffset = 6f
+                restDrawParams.shadowSoft = 5f
+                restDrawParams.shadowOpacity = if (p.isDark) 0.10f else 0.025f
+                restDrawParams.backFallbackColor = null
+                restDrawParams.frostCover = 0f
+                restDrawParams.floating = false
+                restDrawParams.squircle = false
+                renderer.drawLens(canvas, restDrawParams, pair)
+            }
+            drawRestCapsule(bodyCx, cy, bodyHx, bodyHy, bodyHy)
+            if (clearR > 1f) drawRestCapsule(clearCx, clearCy, clearR, clearR, clearR)
+        } else {
+            renderer.drawMetaball(
+                canvas = canvas,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                bodyCx = bodyCx,
+                bodyCy = cy,
+                bodyHx = bodyHx,
+                bodyHy = bodyHy,
+                bodyR = bodyHy,
+                drop1 = clearDrop,
+                drop2 = emptyDrop,
+                drop3 = emptyDrop,
+                smoothPx = dp(11f),
+                density = d,
+                surface = effectiveSurface,
+                tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT,
+                tintMix = focusSpring.x * 0.06f,
+                pointerX = bodyCx,
+                pointerY = cy,
+                pointerStrength = focusSpring.x * 0.06f,
+                pair = pair
+            )
+        }
 
         // Cross fades & scales in out of soft blur once droplet pinches off (`glass-input.tsx:311`)
         if (sepClamped > 0.35f) {

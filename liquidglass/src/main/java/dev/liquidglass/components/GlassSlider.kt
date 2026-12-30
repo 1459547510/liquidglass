@@ -13,18 +13,23 @@ import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import dev.liquidglass.core.GlassBackdropLayout
+import dev.liquidglass.core.GlassChoreographerTicker
 import dev.liquidglass.core.GlassConfig
-import dev.liquidglass.core.GlassDrawParams
+import dev.liquidglass.core.GlassMaterial
 import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticTick
 import dev.liquidglass.core.withAlpha
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * `GlassSlider` (Slide) — matches `controls/RangeSlider.tsx` + `controls/glass/physics.ts`:
@@ -64,6 +69,7 @@ class GlassSlider @JvmOverloads constructor(
     var onValueChanged: ((Float) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val lensDrawParams = MutableGlassDrawParams()
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -77,21 +83,41 @@ class GlassSlider @JvmOverloads constructor(
         Shader.TileMode.CLAMP
     )
     private val pillMatrix = Matrix()
-    private var sceneBmp: Bitmap? = null
-    private var sceneCanvas: Canvas? = null
-    private var sceneShader: BitmapShader? = null
+    private var sceneBmps: Array<Bitmap>? = null
+    private var sceneCanvases: Array<Canvas>? = null
+    private var scenePairs: Array<GlassBackdropLayout.BackdropPair>? = null
+    private var sceneSlot = 0
 
     private val scrubParams = SpringParams(omega = 30f, zeta = 1.0f)
     private val valSpring = SpringState(0.4f, 0f)
     private val openSpring = SpringState(0f, 0f) // 0 resting white pill, 1 wide clear refractive lens
     private var smoothStretch = 0f
 
+    private val touchSlop: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var pressed = false
+    private var pendingTouch = false
+    private var isDragging = false
+    private var hitThumbOnDown = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
     private var dragStartX = 0f
     private var dragStartVal = 0.4f
-    private var animating = false
-    private var lastFrameNs = 0L
     private var lastStepBucket = -1
+
+    private val ticker = GlassChoreographerTicker { dt, _ ->
+        val rm = GlassConfig.isReducedMotion()
+        val m1 = valSpring.step(value, scrubParams, dt, rm)
+        val m2 = openSpring.step(if (pressed) 1f else 0f, GlassSprings.PRESS, dt, rm)
+
+        // Smoothed velocity squash & stretch (`RangeSlider.tsx:124-126`)
+        val targetStretch = (valSpring.v * 0.045f).coerceIn(-0.07f, 0.07f)
+        smoothStretch += (targetStretch - smoothStretch) * (dt * 18f).coerceIn(0f, 1f)
+        if (abs(smoothStretch) < 1e-4f && !m1) smoothStretch = 0f
+
+        invalidate()
+        m1 || m2 || abs(smoothStretch) > 1e-4f
+    }
 
     private val themeListener: () -> Unit = {
         invalidate()
@@ -104,43 +130,15 @@ class GlassSlider @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
-        sceneBmp = null
-        sceneCanvas = null
-        sceneShader = null
-        animating = false
+        ticker.stop()
+        sceneBmps = null
+        sceneCanvases = null
+        scenePairs = null
         super.onDetachedFromWindow()
     }
 
     private fun scheduleTick() {
-        if (!animating) {
-            animating = true
-            lastFrameNs = 0L
-            postOnAnimation(tick)
-        }
-    }
-
-    private val tick = object : Runnable {
-        override fun run() {
-            val now = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
-            lastFrameNs = now
-            val rm = GlassConfig.isReducedMotion()
-            val m1 = valSpring.step(value, scrubParams, dt, rm)
-            val m2 = openSpring.step(if (pressed) 1f else 0f, GlassSprings.PRESS, dt, rm)
-
-            // Smoothed velocity squash & stretch (`RangeSlider.tsx:124-126`)
-            val targetStretch = (valSpring.v * 0.045f).coerceIn(-0.07f, 0.07f)
-            smoothStretch += (targetStretch - smoothStretch) * (dt * 18f).coerceIn(0f, 1f)
-            if (abs(smoothStretch) < 1e-4f && !m1) smoothStretch = 0f
-
-            invalidate()
-            if (m1 || m2 || pressed || abs(smoothStretch) > 1e-4f) {
-                postOnAnimation(this)
-            } else {
-                animating = false
-                lastFrameNs = 0L
-            }
-        }
+        ticker.start()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -148,27 +146,54 @@ class GlassSlider @JvmOverloads constructor(
         val trackW = (width - padH * 2f).coerceAtLeast(1f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pressed = true
                 val curKnobX = padH + trackW * valSpring.x.coerceIn(0f, 1f)
-                val hitThumb = abs(event.x - curKnobX) <= dp(34f)
-                val startV = if (hitThumb) {
-                    value
-                } else {
-                    val jumped = ((event.x - padH) / trackW).coerceIn(0f, 1f)
-                    value = jumped
-                    jumped
-                }
-                dragStartX = event.x
-                dragStartVal = startV
-                lastStepBucket = (value * 20).toInt()
-                glassHapticTick()
-                parent?.requestDisallowInterceptTouchEvent(true)
-                scheduleTick()
+                downX = event.x
+                downY = event.y
+                downTime = event.eventTime
+                hitThumbOnDown = abs(event.x - curKnobX) <= dp(34f)
+                pendingTouch = true
+                isDragging = false
+                pressed = false
+                // Do NOT call requestDisallowInterceptTouchEvent(true) and do NOT jump value yet:
+                // allow parent ScrollView / RecyclerView to intercept vertical scroll gestures cleanly!
+                return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!pressed) return false
-                val dx = event.x - dragStartX
-                val next = (dragStartVal + dx / trackW).coerceIn(0f, 1f)
+                if (!pendingTouch && !isDragging) return false
+                val dx = event.x - downX
+                val dy = event.y - downY
+                if (!isDragging) {
+                    val absDx = abs(dx)
+                    val absDy = abs(dy)
+                    if (absDy > touchSlop && absDy > absDx) {
+                        // Vertical scroll intent: yield immediately to parent without changing value!
+                        pendingTouch = false
+                        pressed = false
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        return false
+                    }
+                    if (absDx > touchSlop && absDx >= absDy * 1.15f) {
+                        // Intentional horizontal scrub: lock parent scroll and engage liquid lens!
+                        isDragging = true
+                        pendingTouch = false
+                        pressed = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        dragStartX = downX
+                        dragStartVal = if (hitThumbOnDown) {
+                            value
+                        } else {
+                            ((downX - padH) / trackW).coerceIn(0f, 1f)
+                        }
+                        val next = (dragStartVal + dx / trackW).coerceIn(0f, 1f)
+                        value = next
+                        lastStepBucket = (next * 20).toInt()
+                        glassHapticTick()
+                        scheduleTick()
+                        return true
+                    }
+                    return true
+                }
+                val next = (dragStartVal + (event.x - dragStartX) / trackW).coerceIn(0f, 1f)
                 value = next
                 val bucket = (next * 20).toInt()
                 if (bucket != lastStepBucket) {
@@ -176,12 +201,35 @@ class GlassSlider @JvmOverloads constructor(
                     lastStepBucket = bucket
                 }
                 scheduleTick()
+                return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                val dx = event.x - downX
+                val dy = event.y - downY
+                val wasStationaryTap = pendingTouch && !isDragging &&
+                    hypot(dx.toDouble(), dy.toDouble()) <= touchSlop &&
+                    (event.eventTime - downTime) < 350L
+                pendingTouch = false
+                isDragging = false
+                pressed = false
+                lastStepBucket = -1
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (wasStationaryTap) {
+                    val jumped = ((event.x - padH) / trackW).coerceIn(0f, 1f)
+                    value = jumped
+                    glassHapticTick()
+                }
+                scheduleTick()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                pendingTouch = false
+                isDragging = false
                 pressed = false
                 lastStepBucket = -1
                 parent?.requestDisallowInterceptTouchEvent(false)
                 scheduleTick()
+                return true
             }
         }
         return true
@@ -222,16 +270,30 @@ class GlassSlider @JvmOverloads constructor(
         val fillEnd = (padH + trackW * cur).coerceIn(padH + trackH, width - padH)
 
         val lensActive = pc > 0.01f
+        val useOffscreen = lensActive && renderer.isUsingAgsl && canvas.isHardwareAccelerated
         val sc: Canvas
-        if (lensActive) {
-            if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
-                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                sceneBmp = b
-                sceneCanvas = Canvas(b)
-                sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        var activeBmp: Bitmap? = null
+        var activePair: GlassBackdropLayout.BackdropPair? = null
+        if (useOffscreen) {
+            val existing = sceneBmps
+            if (existing == null || existing[0].width != width || existing[0].height != height) {
+                val b0 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val b1 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val s0 = BitmapShader(b0, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val s1 = BitmapShader(b1, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                sceneBmps = arrayOf(b0, b1)
+                sceneCanvases = arrayOf(Canvas(b0), Canvas(b1))
+                scenePairs = arrayOf(
+                    GlassBackdropLayout.BackdropPair(s0, s0, isFullScreen = false),
+                    GlassBackdropLayout.BackdropPair(s1, s1, isFullScreen = false)
+                )
+                sceneSlot = 0
             }
-            sc = sceneCanvas ?: return
-            sceneBmp?.eraseColor(Color.TRANSPARENT)
+            sceneSlot = (sceneSlot + 1) and 1
+            activeBmp = sceneBmps?.get(sceneSlot)
+            activePair = scenePairs?.get(sceneSlot)
+            sc = sceneCanvases?.get(sceneSlot) ?: return
+            activeBmp?.eraseColor(Color.TRANSPARENT)
         } else {
             sc = canvas
         }
@@ -255,37 +317,40 @@ class GlassSlider @JvmOverloads constructor(
 
         // 3. When pressed/opening (`lensActive`), blit scene & render the wide clear refractive AGSL lens!
         if (lensActive) {
-            sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-            renderer.drawLens(
-                canvas,
-                GlassDrawParams(
-                    viewWidth = width.toFloat(),
-                    viewHeight = height.toFloat(),
-                    centerX = knobX,
-                    centerY = cy,
-                    halfW = thumbHw,
-                    halfH = thumbHh,
-                    stretchX = stretchX,
-                    stretchY = stretchY,
-                    cornerRadius = thumbHh,
-                    density = d,
-                    surface = GlassSurface.CLEAR,
-                    optics = GlassOptics.LENS_CAPSULE.copy(
-                        bevelDp = 11f + 10f * pc,
-                        refractionDp = (6f + 22f * pc) * pc,
-                        magnification = 0.03f * pc,
-                        dispersion = 0.24f * pc,
-                        frostAmount = 0f,
-                        blurPx = 0f
-                    ),
-                    palette = p,
-                    shadowOffset = (3f + 4f * pc) * pc,
-                    shadowSoft = (6f + 8f * pc),
-                    shadowOpacity = (if (p.isDark) 0.20f else 0.12f) * pc,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#23252A") else Color.parseColor("#F5F6F9")
-                ),
-                sceneShader
-            )
+            if (useOffscreen) {
+                activeBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+            }
+            lensDrawParams.viewWidth = width.toFloat()
+            lensDrawParams.viewHeight = height.toFloat()
+            lensDrawParams.centerX = knobX
+            lensDrawParams.centerY = cy
+            lensDrawParams.halfW = thumbHw
+            lensDrawParams.halfH = thumbHh
+            lensDrawParams.stretchX = stretchX
+            lensDrawParams.stretchY = stretchY
+            lensDrawParams.cornerRadius = thumbHh
+            lensDrawParams.density = d
+            lensDrawParams.surface = GlassSurface.CLEAR
+            lensDrawParams.material = GlassMaterial.CLEAR
+            lensDrawParams.tintColor = Color.TRANSPARENT
+            lensDrawParams.tintMix = 0f
+            lensDrawParams.setOptics(GlassOptics.LENS_CAPSULE)
+            lensDrawParams.bevelDp = 11f + 10f * pc
+            lensDrawParams.refractionDp = (6f + 22f * pc) * pc
+            lensDrawParams.magnification = 0.03f * pc
+            lensDrawParams.dispersion = 0.24f * pc
+            lensDrawParams.frostAmount = 0f
+            lensDrawParams.palette = p
+            lensDrawParams.pointerStrength = 0f
+            lensDrawParams.lightMix = 0f
+            lensDrawParams.shadowOffset = (3f + 4f * pc) * pc
+            lensDrawParams.shadowSoft = 6f + 8f * pc
+            lensDrawParams.shadowOpacity = (if (p.isDark) 0.20f else 0.12f) * pc
+            lensDrawParams.backFallbackColor = if (p.isDark) LENS_FALLBACK_DARK else LENS_FALLBACK_LIGHT
+            lensDrawParams.frostCover = 0f
+            lensDrawParams.floating = false
+            lensDrawParams.squircle = false
+            renderer.drawLens(canvas, lensDrawParams, activePair)
         }
 
         // 4. Resting creamy white pill (`frostCenter=#FFFFFF`, `frostEdge=#E9EBEF` in both themes!)
@@ -320,5 +385,10 @@ class GlassSlider @JvmOverloads constructor(
             pillBorderPaint.color = withAlpha(Color.BLACK, 0.09f * a)
             canvas.drawRoundRect(rect, effHh, effHh, pillBorderPaint)
         }
+    }
+
+    companion object {
+        private const val LENS_FALLBACK_DARK = 0xFF23252A.toInt()
+        private const val LENS_FALLBACK_LIGHT = 0xFFF5F6F9.toInt()
     }
 }

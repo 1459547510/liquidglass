@@ -16,9 +16,12 @@ import dev.liquidglass.core.GlassBudSpec
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassIconType
 import dev.liquidglass.core.GlassIcons
+import dev.liquidglass.core.GlassMaterial
+import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
@@ -58,6 +61,7 @@ class GlassSearch @JvmOverloads constructor(
     var onActionDropletClicked: ((index: Int) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val restDrawParams = MutableGlassDrawParams()
     private val drop1 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop2 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop3 = floatArrayOf(0f, 0f, 0f, 0f)
@@ -286,29 +290,73 @@ class GlassSearch @JvmOverloads constructor(
         drop3[2] = dropR * c.coerceIn(0f, 1f)
         drop3[3] = drop3[2]
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        renderer.drawMetaball(
-            canvas = canvas,
-            viewW = width.toFloat(),
-            viewH = height.toFloat(),
-            bodyCx = bodyCx,
-            bodyCy = cy,
-            bodyHx = bodyW * 0.5f,
-            bodyHy = r,
-            bodyR = r,
-            drop1 = drop1,
-            drop2 = drop2,
-            drop3 = drop3,
-            smoothPx = fieldH * GlassBudSpec.SOFTNESS,
-            density = d,
-            surface = surface,
-            tintColor = Color.TRANSPARENT,
-            tintMix = 0f,
-            pointerX = bodyCx,
-            pointerY = cy,
-            pointerStrength = 0f,
-            pair = pair
-        )
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        } else {
+            null
+        }
+        val effectiveSurface = surface
+        // Fast fp16 path when at rest (droplets are separated with zero metaball neck!) — avoids running
+        // multi-body METABALL_AGSL on every 120Hz scroll frame!
+        val useFastRestPath = !animating && (effectiveSurface == GlassSurface.FROSTED || effectiveSurface == GlassSurface.HYBRID)
+        if (useFastRestPath) {
+            fun drawRestCapsule(cx: Float, cy: Float, hx: Float, hy: Float, rad: Float) {
+                if (hx <= 0.5f || hy <= 0.5f) return
+                restDrawParams.viewWidth = width.toFloat()
+                restDrawParams.viewHeight = height.toFloat()
+                restDrawParams.centerX = cx
+                restDrawParams.centerY = cy
+                restDrawParams.halfW = hx
+                restDrawParams.halfH = hy
+                restDrawParams.stretchX = 1f
+                restDrawParams.stretchY = 1f
+                restDrawParams.cornerRadius = rad
+                restDrawParams.density = d
+                restDrawParams.surface = effectiveSurface
+                restDrawParams.material = GlassMaterial.CLEAR
+                restDrawParams.tintColor = Color.TRANSPARENT
+                restDrawParams.tintMix = 0f
+                restDrawParams.setOptics(GlassOptics.forSurface(effectiveSurface))
+                restDrawParams.palette = p
+                restDrawParams.pointerStrength = 0f
+                restDrawParams.lightMix = 0f
+                restDrawParams.shadowOffset = 6f
+                restDrawParams.shadowSoft = 5f
+                restDrawParams.shadowOpacity = if (p.isDark) 0.10f else 0.025f
+                restDrawParams.backFallbackColor = null
+                restDrawParams.frostCover = 0f
+                restDrawParams.floating = false
+                restDrawParams.squircle = false
+                renderer.drawLens(canvas, restDrawParams, pair)
+            }
+            drawRestCapsule(bodyCx, cy, bodyW * 0.5f, r, r)
+            if (drop1[2] > 1f) drawRestCapsule(drop1[0], drop1[1], drop1[2], drop1[3], drop1[2])
+            if (drop2[2] > 1f) drawRestCapsule(drop2[0], drop2[1], drop2[2], drop2[3], drop2[2])
+            if (drop3[2] > 1f) drawRestCapsule(drop3[0], drop3[1], drop3[2], drop3[3], drop3[2])
+        } else {
+            renderer.drawMetaball(
+                canvas = canvas,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                bodyCx = bodyCx,
+                bodyCy = cy,
+                bodyHx = bodyW * 0.5f,
+                bodyHy = r,
+                bodyR = r,
+                drop1 = drop1,
+                drop2 = drop2,
+                drop3 = drop3,
+                smoothPx = fieldH * GlassBudSpec.SOFTNESS,
+                density = d,
+                surface = effectiveSurface,
+                tintColor = Color.TRANSPARENT,
+                tintMix = 0f,
+                pointerX = bodyCx,
+                pointerY = cy,
+                pointerStrength = 0f,
+                pair = pair
+            )
+        }
 
         // Magnifier icon inside field
         GlassIcons.draw(canvas, GlassIconType.SEARCH, inset + dp(23f), cy, dp(18f), p.textMuted, dp(2f))

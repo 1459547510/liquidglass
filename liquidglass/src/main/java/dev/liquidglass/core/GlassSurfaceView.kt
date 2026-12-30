@@ -86,6 +86,7 @@ open class GlassSurfaceView @JvmOverloads constructor(
         set(value) { field = value; invalidate() }
 
     protected val renderer = GlassRenderer()
+    private val drawParams = MutableGlassDrawParams()
     private val pressSpring = SpringState(0f, 0f)
     private val lightSpring = SpringState(0f, 0f)
     private var pressTarget = 0f
@@ -96,8 +97,19 @@ open class GlassSurfaceView @JvmOverloads constructor(
     // Live pointer position for directional rim highlight lean (`uLightDir`)
     private var pointerX = 0f
     private var pointerY = 0f
-    private var lastFrameNs = 0L
-    private var animating = false
+
+    private val ticker = GlassChoreographerTicker { dt, _ ->
+        val rm = GlassConfig.isReducedMotion()
+        val movingA = pressSpring.step(pressTarget, GlassSprings.PRESS, dt, rm)
+        val movingB = lightSpring.step(
+            lightTarget,
+            if (lightTarget > 0.001f) GlassSprings.LIGHT_RISE else GlassSprings.LIGHT_FADE,
+            dt,
+            rm
+        )
+        invalidate()
+        movingA || movingB
+    }
 
     private val themeListener: () -> Unit = {
         if (explicitSurface == null) {
@@ -122,39 +134,12 @@ open class GlassSurfaceView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
-        animating = false
+        ticker.stop()
         super.onDetachedFromWindow()
     }
 
-    private val frameTick = object : Runnable {
-        override fun run() {
-            val now = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
-            lastFrameNs = now
-            val rm = GlassConfig.isReducedMotion()
-            val movingA = pressSpring.step(pressTarget, GlassSprings.PRESS, dt, rm)
-            val movingB = lightSpring.step(
-                lightTarget,
-                if (lightTarget > 0.001f) GlassSprings.LIGHT_RISE else GlassSprings.LIGHT_FADE,
-                dt,
-                rm
-            )
-            invalidate()
-            if (movingA || movingB) {
-                postOnAnimation(this)
-            } else {
-                animating = false
-                lastFrameNs = 0L
-            }
-        }
-    }
-
     protected fun scheduleTick() {
-        if (!animating) {
-            animating = true
-            lastFrameNs = 0L
-            postOnAnimation(frameTick)
-        }
+        ticker.start()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -212,7 +197,11 @@ open class GlassSurfaceView @JvmOverloads constructor(
         val lightLen = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
         val ldX = if (lightSpring.x > 0.01f && lightLen > 4f) pointerX / lightLen else 0.55f
         val ldY = if (lightSpring.x > 0.01f && lightLen > 4f) pointerY / lightLen else -0.83f
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this, forceRefresh = liveBackdrop)
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this, forceRefresh = liveBackdrop)
+        } else {
+            null
+        }
         val maxSide = maxOf(halfW, halfH) * 2f
         val radiusPx = (maxSide * GlassLightSpec.SIZE_RATIO).coerceIn(GlassLightSpec.SIZE_MIN_DP * d, GlassLightSpec.SIZE_MAX_DP * d)
         val p = GlassConfig.palette
@@ -224,39 +213,38 @@ open class GlassSurfaceView @JvmOverloads constructor(
             shadowOpacity
         }
 
-        renderer.drawLens(
-            canvas,
-            GlassDrawParams(
-                viewWidth = w,
-                viewHeight = h,
-                centerX = w * 0.5f,
-                centerY = h * 0.5f,
-                halfW = halfW,
-                halfH = halfH,
-                stretchX = scale,
-                stretchY = scale,
-                cornerRadius = cornerRadiusDp * d,
-                density = d,
-                surface = glassSurface,
-                material = glassMaterial,
-                tintColor = glassTintColor,
-                tintMix = glassTintMix,
-                optics = optics,
-                palette = p,
-                lightDirX = ldX,
-                lightDirY = ldY,
-                lightMix = if (lightSpring.x > 0.01f) 0.72f else 0.0f,
-                pointerX = pressOriginX,
-                pointerY = pressOriginY,
-                pointerRadius = radiusPx,
-                pointerStrength = lightSpring.x.coerceIn(0f, 1f),
-                shadowOffset = shadowOffsetDp,
-                shadowSoft = shadowSoftDp,
-                shadowOpacity = effectiveShadowOp,
-                squircle = squircleCorners
-            ),
-            pair
-        )
+        drawParams.viewWidth = w
+        drawParams.viewHeight = h
+        drawParams.centerX = w * 0.5f
+        drawParams.centerY = h * 0.5f
+        drawParams.halfW = halfW
+        drawParams.halfH = halfH
+        drawParams.stretchX = scale
+        drawParams.stretchY = scale
+        drawParams.cornerRadius = cornerRadiusDp * d
+        drawParams.density = d
+        drawParams.surface = glassSurface
+        drawParams.material = glassMaterial
+        drawParams.tintColor = glassTintColor
+        drawParams.tintMix = glassTintMix
+        drawParams.setOptics(optics)
+        drawParams.palette = p
+        drawParams.lightDirX = ldX
+        drawParams.lightDirY = ldY
+        drawParams.lightMix = if (lightSpring.x > 0.01f) 0.72f else 0.0f
+        drawParams.pointerX = pressOriginX
+        drawParams.pointerY = pressOriginY
+        drawParams.pointerRadius = radiusPx
+        drawParams.pointerStrength = lightSpring.x.coerceIn(0f, 1f)
+        drawParams.shadowOffset = shadowOffsetDp
+        drawParams.shadowSoft = shadowSoftDp
+        drawParams.shadowOpacity = effectiveShadowOp
+        drawParams.backFallbackColor = null
+        drawParams.frostCover = 0f
+        drawParams.floating = false
+        drawParams.squircle = squircleCorners
+
+        renderer.drawLens(canvas, drawParams, pair)
     }
 
     /** Ensure glass background updates cleanly if parent scrolls (`liveBackdrop = true`). */

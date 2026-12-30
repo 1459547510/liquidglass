@@ -60,6 +60,16 @@ class GlassToaster private constructor(activity: Activity) {
     private var nextId = 1L
     private var overlay: GlassToastOverlay? = null
 
+    /** Extra top offset in dp (e.g. `84f` to clear a floating top glass bar cleanly). */
+    var topOffsetDp: Float = defaultTopOffsetDp
+        set(value) {
+            val safe = value.coerceAtLeast(0f)
+            if (field != safe) {
+                field = safe
+                overlay?.setExtraTopOffsetDp(safe)
+            }
+        }
+
     fun show(
         title: String,
         description: String = "",
@@ -109,13 +119,18 @@ class GlassToaster private constructor(activity: Activity) {
         val existing = overlay
         if (existing != null && existing.isAttachedToWindow) return existing
         val root = act.findViewById<ViewGroup>(android.R.id.content) ?: return null
-        val created = GlassToastOverlay(act, ::dismiss, ::clear)
+        val created = GlassToastOverlay(act, ::dismiss, ::clear).apply {
+            setExtraTopOffsetDp(topOffsetDp)
+        }
         root.addView(created, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         overlay = created
         return created
     }
 
     companion object {
+        /** Global default extra top offset in dp applied to newly created [GlassToaster] instances. */
+        var defaultTopOffsetDp: Float = 0f
+
         private val registry = WeakHashMap<Activity, GlassToaster>()
         fun of(activity: Activity): GlassToaster = registry.getOrPut(activity) { GlassToaster(activity) }
     }
@@ -132,6 +147,16 @@ private class GlassToastOverlay(
     private var expanded = false
     private var currentItems = emptyList<GlassToastItem>()
     private var topSystemInsetPx = 0
+    private var extraTopOffsetDp = 0f
+
+    fun setExtraTopOffsetDp(offsetDp: Float) {
+        extraTopOffsetDp = offsetDp.coerceAtLeast(0f)
+        (headerBar.layoutParams as? LayoutParams)?.let { hlp ->
+            hlp.topMargin = topBarOffsetPx()
+            headerBar.layoutParams = hlp
+        }
+        if (cards.isNotEmpty()) layoutCards(animate = false)
+    }
 
     init {
         clipChildren = false
@@ -182,7 +207,7 @@ private class GlassToastOverlay(
     private fun topBarOffsetPx(): Int {
         val liveTop = ViewCompat.getRootWindowInsets(this)
             ?.getInsets(WindowInsetsCompat.Type.systemBars())?.top ?: topSystemInsetPx
-        return maxOf(liveTop + dpPx(10f), dpPx(44f))
+        return maxOf(liveTop + dpPx(10f), dpPx(44f)) + dpPx(extraTopOffsetDp)
     }
 
     fun sync(items: List<GlassToastItem>, triggerLean: Boolean) {

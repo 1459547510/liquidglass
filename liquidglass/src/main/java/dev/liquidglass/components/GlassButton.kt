@@ -5,12 +5,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import dev.liquidglass.core.GlassBackdropLayout
+import dev.liquidglass.core.GlassChoreographerTicker
 import dev.liquidglass.core.GlassConfig
-import dev.liquidglass.core.GlassDrawParams
 import dev.liquidglass.core.GlassIconType
 import dev.liquidglass.core.GlassIcons
 import dev.liquidglass.core.GlassLightSpec
@@ -20,6 +22,7 @@ import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
@@ -134,10 +137,16 @@ open class GlassButton @JvmOverloads constructor(
     var onClick: (() -> Unit)? = null
 
     private val renderer = GlassRenderer()
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val drawParams = MutableGlassDrawParams()
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textSize = context.glassSp(buttonSize.textSp)
     }
+    private var cachedDrawText: String = text
+    private var cachedTextKeySrc: String = ""
+    private var cachedTextKeyAvailW: Float = -1f
+    private var cachedTextKeySize: Float = -1f
+    private var cachedDrawTextW: Float = 0f
 
     private val lightRiseSpring = SpringParams(omega = 26.18f, zeta = 0.80f)
     private val lightFadeSpring = SpringParams(omega = 14.96f, zeta = 1.0f)
@@ -160,8 +169,25 @@ open class GlassButton @JvmOverloads constructor(
     private var pointerY = 0f
     private var swapStartNs = 0L
     private var swapActive = false
-    private var animating = false
-    private var lastFrameNs = 0L
+
+    private val ticker = GlassChoreographerTicker { dt, frameTimeNs ->
+        val rm = GlassConfig.isReducedMotion()
+        val m1 = pressSpring.step(pressTarget, GlassSprings.PRESS, dt, rm)
+        val m2 = lightSpring.step(
+            lightTarget,
+            if (lightTarget > lightSpring.x) lightRiseSpring else lightFadeSpring,
+            dt,
+            rm
+        )
+        val m3 = pullXSpring.step(pullTargetX, pullSpring, dt, rm)
+        val m4 = pullYSpring.step(pullTargetY, pullSpring, dt, rm)
+        if (swapActive) {
+            val elapsed = (frameTimeNs - swapStartNs) / 1e9f
+            if (elapsed >= 0.34f + text.length * 0.01f) swapActive = false
+        }
+        invalidate()
+        m1 || m2 || m3 || m4 || swapActive
+    }
 
     private val themeListener: () -> Unit = {
         invalidate()
@@ -187,45 +213,12 @@ open class GlassButton @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
-        animating = false
+        ticker.stop()
         super.onDetachedFromWindow()
     }
 
-    private val tick = object : Runnable {
-        override fun run() {
-            val now = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
-            lastFrameNs = now
-            val rm = GlassConfig.isReducedMotion()
-            val m1 = pressSpring.step(pressTarget, GlassSprings.PRESS, dt, rm)
-            val m2 = lightSpring.step(
-                lightTarget,
-                if (lightTarget > lightSpring.x) lightRiseSpring else lightFadeSpring,
-                dt,
-                rm
-            )
-            val m3 = pullXSpring.step(pullTargetX, pullSpring, dt, rm)
-            val m4 = pullYSpring.step(pullTargetY, pullSpring, dt, rm)
-            if (swapActive) {
-                val elapsed = (now - swapStartNs) / 1e9f
-                if (elapsed >= 0.34f + text.length * 0.01f) swapActive = false
-            }
-            invalidate()
-            if (m1 || m2 || m3 || m4 || swapActive) {
-                postOnAnimation(this)
-            } else {
-                animating = false
-                lastFrameNs = 0L
-            }
-        }
-    }
-
     private fun scheduleTick() {
-        if (!animating) {
-            animating = true
-            lastFrameNs = 0L
-            postOnAnimation(tick)
-        }
+        ticker.start()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -323,42 +316,47 @@ open class GlassButton @JvmOverloads constructor(
         val len = hypot(pointerX.toDouble(), pointerY.toDouble()).toFloat()
         val ldX = if (lightSpring.x > 0.01f && len > 2f) pointerX / len else 0.55f
         val ldY = if (lightSpring.x > 0.01f && len > 2f) pointerY / len else -0.83f
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        } else {
+            null
+        }
 
         canvas.save()
-        alpha = if (!isEnabled) 0.42f else 1f
-        renderer.drawLens(
-            canvas,
-            GlassDrawParams(
-                viewWidth = width.toFloat(),
-                viewHeight = height.toFloat(),
-                centerX = cx,
-                centerY = cy,
-                halfW = hw,
-                halfH = hh,
-                stretchX = stretchX,
-                stretchY = stretchY,
-                cornerRadius = cr,
-                density = d,
-                surface = effectiveSurface,
-                material = material,
-                tintColor = tintColor,
-                tintMix = tintMix,
-                optics = GlassOptics.forSurface(effectiveSurface),
-                palette = p,
-                lightDirX = ldX,
-                lightDirY = ldY,
-                lightMix = if (lightSpring.x > 0.01f) 0.78f else 0.0f,
-                pointerX = pressOriginX,
-                pointerY = pressOriginY,
-                pointerRadius = (maxOf(hw, hh) * 1.4f).coerceIn(36f * d, 180f * d),
-                pointerStrength = lightSpring.x,
-                shadowOffset = 6f,
-                shadowSoft = 5f + pressSpring.x * 3f,
-                shadowOpacity = if (p.isDark) 0.14f else 0.04f
-            ),
-            pair
-        )
+        val targetAlpha = if (!isEnabled) 0.42f else 1f
+        if (alpha != targetAlpha) alpha = targetAlpha
+
+        drawParams.viewWidth = width.toFloat()
+        drawParams.viewHeight = height.toFloat()
+        drawParams.centerX = cx
+        drawParams.centerY = cy
+        drawParams.halfW = hw
+        drawParams.halfH = hh
+        drawParams.stretchX = stretchX
+        drawParams.stretchY = stretchY
+        drawParams.cornerRadius = cr
+        drawParams.density = d
+        drawParams.surface = effectiveSurface
+        drawParams.material = material
+        drawParams.tintColor = tintColor
+        drawParams.tintMix = tintMix
+        drawParams.setOptics(GlassOptics.forSurface(effectiveSurface))
+        drawParams.palette = p
+        drawParams.lightDirX = ldX
+        drawParams.lightDirY = ldY
+        drawParams.lightMix = if (lightSpring.x > 0.01f) 0.78f else 0.0f
+        drawParams.pointerX = pressOriginX
+        drawParams.pointerY = pressOriginY
+        drawParams.pointerRadius = (maxOf(hw, hh) * 1.4f).coerceIn(36f * d, 180f * d)
+        drawParams.pointerStrength = lightSpring.x
+        drawParams.shadowOffset = 6f
+        drawParams.shadowSoft = 5f + pressSpring.x * 3f
+        drawParams.shadowOpacity = if (p.isDark) 0.14f else 0.04f
+        drawParams.backFallbackColor = null
+        drawParams.frostCover = 0f
+        drawParams.floating = false
+        drawParams.squircle = false
+        renderer.drawLens(canvas, drawParams, pair)
 
         // Draw content moving & scaling harmoniously with press swell + gel pull
         canvas.translate(cx, cy)
@@ -367,14 +365,47 @@ open class GlassButton @JvmOverloads constructor(
         val fg = customTextColor ?: when {
             material == GlassMaterial.TINTED && tintColor != Color.TRANSPARENT -> {
                 val lum = (0.299 * Color.red(tintColor) + 0.587 * Color.green(tintColor) + 0.114 * Color.blue(tintColor)) / 255.0
-                if (lum > 0.62) Color.parseColor("#1D1D1F") else Color.WHITE
+                if (lum > 0.62) DARK_INK else Color.WHITE
             }
             else -> p.text
         }
         textPaint.color = fg
         val iconSz = dp(buttonSize.iconDp)
-        val gap = if (icon != null && text.isNotEmpty()) dp(8f) else 0f
-        val textW = if (text.isNotEmpty()) textPaint.measureText(text) else 0f
+        val innerPadH = minOf(dp(buttonSize.padHDp), hw * 0.24f).coerceAtLeast(dp(6f))
+        val maxContentW = (hw * 2f - innerPadH * 2f).coerceAtLeast(dp(12f))
+        val gap = if (icon != null && text.isNotEmpty()) dp(6f) else 0f
+        val availTextW = (maxContentW - (if (icon != null) iconSz + gap else 0f)).coerceAtLeast(0f)
+
+        val displayText: String
+        val textW: Float
+        if (text.isEmpty()) {
+            displayText = ""
+            textW = 0f
+        } else {
+            val curTextSize = textPaint.textSize
+            if (cachedTextKeySrc != text || kotlin.math.abs(cachedTextKeyAvailW - availTextW) > 0.5f || cachedTextKeySize != curTextSize) {
+                val rawW = textPaint.measureText(text)
+                if (rawW <= availTextW + 0.5f || availTextW <= 0f) {
+                    cachedDrawText = text
+                    cachedDrawTextW = rawW
+                } else {
+                    val ellipsized = TextUtils.ellipsize(text, textPaint, availTextW, TextUtils.TruncateAt.END).toString()
+                    cachedDrawText = ellipsized
+                    cachedDrawTextW = textPaint.measureText(ellipsized)
+                }
+                cachedTextKeySrc = text
+                cachedTextKeyAvailW = availTextW
+                cachedTextKeySize = curTextSize
+            }
+            displayText = cachedDrawText
+            textW = cachedDrawTextW
+        }
+
+        // Clip cleanly inside the pill interior so narrow weighted buttons never overflow their rim
+        val clipHalfW = (hw - dp(4f)).coerceAtLeast(1f)
+        val clipHalfH = (hh - dp(2f)).coerceAtLeast(1f)
+        canvas.clipRect(-clipHalfW, -clipHalfH, clipHalfW, clipHalfH)
+
         val totalW = textW + (if (icon != null) iconSz else 0f) + gap
         var cursorX = -totalW * 0.5f
 
@@ -382,15 +413,15 @@ open class GlassButton @JvmOverloads constructor(
             GlassIcons.draw(canvas, icon!!, cursorX + iconSz * 0.5f, 0f, iconSz, fg, iconSz * 0.115f)
             cursorX += iconSz + gap
         }
-        if (text.isNotEmpty()) {
+        if (displayText.isNotEmpty()) {
             val fm = textPaint.fontMetrics
             val baseY = -(fm.ascent + fm.descent) * 0.5f
             if (swapActive) {
                 val elapsed = (System.nanoTime() - swapStartNs) / 1e9f
                 val rgb = fg and 0x00FFFFFF
                 val baseA = (fg ushr 24) and 0xFF
-                for (i in text.indices) {
-                    val s = text[i].toString()
+                for (i in displayText.indices) {
+                    val s = displayText[i].toString()
                     val cw = textPaint.measureText(s)
                     val prog = ((elapsed - i * 0.010f) / 0.25f).coerceIn(0f, 1f)
                     val ease = 1f - (1f - prog) * (1f - prog) * (1f - prog)
@@ -399,7 +430,7 @@ open class GlassButton @JvmOverloads constructor(
                     cursorX += cw
                 }
             } else {
-                canvas.drawText(text, cursorX, baseY, textPaint)
+                canvas.drawText(displayText, cursorX, baseY, textPaint)
                 cursorX += textW
             }
             cursorX += gap
@@ -408,5 +439,9 @@ open class GlassButton @JvmOverloads constructor(
             GlassIcons.draw(canvas, icon!!, cursorX + iconSz * 0.5f, 0f, iconSz, fg, iconSz * 0.115f)
         }
         canvas.restore()
+    }
+
+    companion object {
+        private const val DARK_INK = 0xFF1D1D1F.toInt()
     }
 }

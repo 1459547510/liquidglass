@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
@@ -14,22 +16,29 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import dev.liquidglass.core.GlassBackdropLayout
+import dev.liquidglass.core.GlassChoreographerTicker
 import dev.liquidglass.core.GlassConfig
+import dev.liquidglass.core.GlassMaterial
+import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
+import dev.liquidglass.core.withAlpha
 import java.lang.ref.WeakReference
-import kotlin.math.abs
 import kotlin.math.sin
 
 enum class GlassPopupOpening {
-    /** Select / Dropdown: stretches a liquid neck between trigger and panel before snapping. */
+    /** Select / Dropdown: smoothly expands from the trigger edge with staggered option arrival. */
     STRETCH,
     /** Popover: trigger smoothly unfolds into a compact panel right where it is. */
     MORPH,
@@ -39,9 +48,14 @@ enum class GlassPopupOpening {
 
 /**
  * Shared floating overlay container powering `GlassSelect`, `GlassDropdownMenu`,
- * `GlassPopover`, and `GlassMenu`. Attaches to the Activity content root, handles system
- * Back / predictive-back & Escape dismissal cleanly, and uses `METABALL_AGSL` for real
- * liquid neck stretching, morphing, and staggered option arrival (`glass-popup.tsx`).
+ * `GlassPopover`, and `GlassMenu`.
+ *
+ * Designed for crisp legibility and 120fps fluidity over dense scrolling content:
+ * - Edge-aligned placement (left/center/right smart alignment) with safe system-bar & bottom-bar clearance.
+ * - Dynamic height clamping so scrollable popups never clip off-screen or collide with bottom navigation.
+ * - Subtle adaptive backdrop scrim + elevated `FAST_FROSTED_AGSL` panel + crisp rim hairline so options
+ *   remain unmistakably readable over dense cards.
+ * - VSYNC-paced [GlassChoreographerTicker] spring expansion with zero per-frame allocations.
  */
 internal class GlassPopupOverlay(
     context: Context,
@@ -54,24 +68,27 @@ internal class GlassPopupOverlay(
 ) : FrameLayout(context) {
 
     private val renderer = GlassRenderer()
+    private val panelDrawParams = MutableGlassDrawParams()
+    private val scrimPaint = Paint()
+    private val boostFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val panelRect = RectF()
+    private val panelClipPath = Path()
+
     private val progressSpring = SpringState(0f, 0f)
     private val edgeSpring = SpringState(0f, 0f)
     private val sizeSpring = SpringState(0f, 0f)
-    private val growEdgeParams = SpringParams(omega = 24f, zeta = 0.78f)
-    private val growSizeParams = SpringParams(omega = 20f, zeta = 0.84f)
+    private val growEdgeParams = SpringParams(omega = 24f, zeta = 0.80f)
+    private val growSizeParams = SpringParams(omega = 22f, zeta = 0.86f)
 
     private var target = 1f
     private var closing = false
     private var dismissed = false
-    private var animating = false
-    private var lastFrameNs = 0L
     private var revealElapsedSec = 0f
 
     private val anchorRect = RectF()
     private val targetRect = RectF()
-    private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
-    private val neckDrop = floatArrayOf(0f, 0f, 0f, 0f)
-    private val anchorDrop = floatArrayOf(0f, 0f, 0f, 0f)
+    private val hitRect = Rect()
     private val locTmp = IntArray(2)
     private val rootLoc = IntArray(2)
 
@@ -79,6 +96,60 @@ internal class GlassPopupOverlay(
     private var previousFocusRef: WeakReference<View>? = null
     private var backCallback: Any? = null
     private var backRegistered = false
+
+    private val ticker = GlassChoreographerTicker { dt, _ ->
+        val rm = GlassConfig.isReducedMotion()
+        val sp = if (closing) GlassSprings.QUICK_POPUP_CLOSE else GlassSprings.QUICK_POPUP_OPEN
+        val m1 = progressSpring.step(target, sp, dt, rm)
+        val m2 = edgeSpring.step(target, if (closing) sp else growEdgeParams, dt, rm)
+        val m3 = sizeSpring.step(target, if (closing) sp else growSizeParams, dt, rm)
+
+        val t = progressSpring.x.coerceIn(0f, 1.06f)
+        val tc = t.coerceIn(0f, 1f)
+
+        when (opening) {
+            GlassPopupOpening.STRETCH -> {
+                val dir = if (openBelow) 1f else -1f
+                val sag = if (!closing && tc < 0.65f) sin(tc / 0.65f * Math.PI).toFloat() * dp(2.2f) else 0f
+                anchorView.translationY = dir * sag
+                contentView.alpha = ((tc - 0.14f) / 0.48f).coerceIn(0f, 1f)
+                val sx = 0.92f + 0.08f * t.coerceIn(0f, 1.03f)
+                val sy = 0.86f + 0.14f * t.coerceIn(0f, 1.03f)
+                contentView.scaleX = sx
+                contentView.scaleY = sy
+            }
+            GlassPopupOpening.MORPH -> {
+                anchorView.alpha = (1f - tc * 3.0f).coerceIn(0f, 1f)
+                contentView.alpha = ((tc - 0.25f) / 0.55f).coerceIn(0f, 1f)
+                val s = 0.86f + 0.14f * t.coerceIn(0f, 1.03f)
+                contentView.scaleX = s
+                contentView.scaleY = s
+            }
+            GlassPopupOpening.GROW -> {
+                anchorView.alpha = (1f - tc * 3.5f).coerceIn(0f, 1f)
+                contentView.alpha = ((tc - 0.22f) / 0.52f).coerceIn(0f, 1f)
+                val s = 0.90f + 0.10f * sizeSpring.x.coerceIn(0f, 1.03f)
+                contentView.scaleX = s
+                contentView.scaleY = s
+            }
+        }
+
+        val itemGroup = resolveRevealGroup()
+        applyStaggeredItemReveal(itemGroup, tc, dt)
+        val itemsStillRevealing = !closing && opening == GlassPopupOpening.STRETCH &&
+            itemGroup != null && revealElapsedSec < minOf(itemGroup.childCount, 7) * 0.024f + 0.16f
+
+        invalidate()
+        val keepGoing = m1 || m2 || m3 || itemsStillRevealing
+        if (!keepGoing && closing && !dismissed) {
+            dismissed = true
+            restoreAnchorState(triggerReveal = true)
+            (parent as? ViewGroup)?.removeView(this@GlassPopupOverlay)
+            previousFocusRef?.get()?.takeIf { it.isAttachedToWindow }?.requestFocus()
+            onDismissed?.invoke()
+        }
+        keepGoing
+    }
 
     private val themeListener: () -> Unit = { invalidate() }
 
@@ -100,9 +171,9 @@ internal class GlassPopupOverlay(
 
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
+        ticker.stop()
         unregisterBackCallback()
         restoreAnchorState(triggerReveal = false)
-        animating = false
         super.onDetachedFromWindow()
     }
 
@@ -110,6 +181,8 @@ internal class GlassPopupOverlay(
         val activity = findActivity(anchorView.context)
         val root = activity?.findViewById<ViewGroup>(android.R.id.content) ?: (anchorView.rootView as? ViewGroup) ?: return
         previousFocusRef = WeakReference(activity?.currentFocus)
+        // Refresh overlay backdrop ONCE before opening so frosted glass matches current scrolled list!
+        GlassBackdropLayout.findNearest(anchorView)?.refreshFloatingBackdrops()
         root.addView(this, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         registerBackCallback(activity)
         requestFocus()
@@ -117,10 +190,15 @@ internal class GlassPopupOverlay(
             if (dismissed) return@post
             computeRects(root)
             val lp = contentView.layoutParams as LayoutParams
+            lp.width = targetRect.width().toInt().coerceAtLeast(1)
+            lp.height = targetRect.height().toInt().coerceAtLeast(1)
             lp.leftMargin = targetRect.left.toInt()
             lp.topMargin = targetRect.top.toInt()
             lp.gravity = Gravity.TOP or Gravity.START
             contentView.layoutParams = lp
+            // Pivot expansion cleanly from the anchor-facing edge!
+            contentView.pivotX = (anchorRect.centerX() - targetRect.left).coerceIn(0f, targetRect.width())
+            contentView.pivotY = if (openBelow) 0f else targetRect.height()
             target = 1f
             closing = false
             revealElapsedSec = 0f
@@ -140,7 +218,7 @@ internal class GlassPopupOverlay(
         if (dismissed) return
         dismissed = true
         closing = true
-        animating = false
+        ticker.stop()
         unregisterBackCallback()
         restoreAnchorState(triggerReveal = false)
         (parent as? ViewGroup)?.removeView(this)
@@ -215,6 +293,14 @@ internal class GlassPopupOverlay(
         return null
     }
 
+    private fun resolveRevealGroup(): ViewGroup? {
+        return when (val cv = contentView) {
+            is ScrollView -> cv.getChildAt(0) as? ViewGroup
+            is ViewGroup -> cv
+            else -> null
+        }
+    }
+
     private fun computeRects(root: ViewGroup) {
         root.getLocationInWindow(rootLoc)
         anchorView.getLocationInWindow(locTmp)
@@ -222,38 +308,55 @@ internal class GlassPopupOverlay(
         val ay = (locTmp[1] - rootLoc[1]).toFloat()
         anchorRect.set(ax, ay, ax + anchorView.width, ay + anchorView.height)
 
-        val spaceBelow = root.height - anchorRect.bottom - dp(16f)
-        val spaceAbove = anchorRect.top - dp(16f)
-        openBelow = spaceBelow >= panelHeightPx || spaceBelow >= spaceAbove
+        val sysBars = ViewCompat.getRootWindowInsets(root)?.getInsets(WindowInsetsCompat.Type.systemBars())
+        val topSafe = (sysBars?.top ?: 0) + dp(14f)
+        // Reserve generous clearance above navigation bar & floating bottom tab bar
+        val bottomSafe = (sysBars?.bottom ?: 0) + dp(96f)
+        val marginH = dp(14f)
+        val gap = dp(8f)
 
-        val gap = if (opening == GlassPopupOpening.STRETCH) dp(12f) else dp(8f)
-        val left = (anchorRect.centerX() - panelWidthPx * 0.5f)
-            .coerceIn(dp(14f), (root.width - panelWidthPx - dp(14f)).coerceAtLeast(dp(14f)))
+        val availBelow = (root.height - bottomSafe - anchorRect.bottom - gap).coerceAtLeast(0f)
+        val availAbove = (anchorRect.top - topSafe - gap).coerceAtLeast(0f)
+        openBelow = availBelow >= panelHeightPx || availBelow >= availAbove
+
+        val maxW = (root.width - marginH * 2f).coerceAtLeast(dp(120f))
+        val effW = panelWidthPx.toFloat().coerceAtMost(maxW)
+        val maxH = (if (opening == GlassPopupOpening.MORPH) (root.height - topSafe - bottomSafe) else if (openBelow) availBelow else availAbove)
+            .coerceAtLeast(dp(96f))
+        val effH = panelHeightPx.toFloat().coerceAtMost(maxH)
+
+        // Edge-aligned horizontal positioning so left/right column triggers align crisply!
+        val relCenter = anchorRect.centerX() / root.width.coerceAtLeast(1).toFloat()
+        val idealLeft = when {
+            relCenter < 0.38f -> anchorRect.left
+            relCenter > 0.62f -> anchorRect.right - effW
+            else -> anchorRect.centerX() - effW * 0.5f
+        }
+        val left = idealLeft.coerceIn(marginH, (root.width - effW - marginH).coerceAtLeast(marginH))
+
         val top = when {
             opening == GlassPopupOpening.MORPH -> {
-                (anchorRect.centerY() - panelHeightPx * 0.5f)
-                    .coerceIn(dp(14f), (root.height - panelHeightPx - dp(14f)).coerceAtLeast(dp(14f)))
+                (anchorRect.centerY() - effH * 0.5f)
+                    .coerceIn(topSafe, (root.height - bottomSafe - effH).coerceAtLeast(topSafe))
             }
             openBelow -> {
-                (anchorRect.bottom + gap).coerceAtMost((root.height - panelHeightPx - dp(14f)).coerceAtLeast(dp(14f)))
+                (anchorRect.bottom + gap)
+                    .coerceIn(topSafe, (root.height - bottomSafe - effH).coerceAtLeast(topSafe))
             }
             else -> {
-                (anchorRect.top - gap - panelHeightPx).coerceAtLeast(dp(14f))
+                (anchorRect.top - gap - effH)
+                    .coerceIn(topSafe, (root.height - bottomSafe - effH).coerceAtLeast(topSafe))
             }
         }
-        targetRect.set(left, top, left + panelWidthPx, top + panelHeightPx)
+        targetRect.set(left, top, left + effW, top + effH)
     }
 
     private fun scheduleTick() {
-        if (!animating) {
-            animating = true
-            lastFrameNs = 0L
-            postOnAnimation(tick)
-        }
+        ticker.start()
     }
 
-    private fun applyStaggeredItemReveal(t: Float, dt: Float) {
-        val vg = contentView as? ViewGroup ?: return
+    private fun applyStaggeredItemReveal(vg: ViewGroup?, t: Float, dt: Float) {
+        if (vg == null) return
         if (opening != GlassPopupOpening.STRETCH) {
             for (i in 0 until vg.childCount) {
                 val ch = vg.getChildAt(i)
@@ -262,90 +365,31 @@ internal class GlassPopupOverlay(
             }
             return
         }
-        if (!closing && t > 0.28f) {
+        if (!closing && t > 0.16f) {
             revealElapsedSec += dt
         }
+        val maxAnim = minOf(vg.childCount, 8)
         for (i in 0 until vg.childCount) {
             val ch = vg.getChildAt(i)
             if (closing) {
-                ch.alpha = ((t - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                ch.alpha = ((t - 0.50f) / 0.50f).coerceIn(0f, 1f)
                 ch.translationY = 0f
-            } else {
-                val slot = minOf(i, 7)
-                val prog = ((revealElapsedSec - slot * 0.028f) / 0.16f).coerceIn(0f, 1f)
+            } else if (i < maxAnim) {
+                val prog = ((revealElapsedSec - i * 0.022f) / 0.14f).coerceIn(0f, 1f)
                 val ease = 1f - (1f - prog) * (1f - prog)
                 ch.alpha = ease
-                ch.translationY = (1f - ease) * dp(6f)
-            }
-        }
-    }
-
-    private val tick = object : Runnable {
-        override fun run() {
-            val now = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
-            lastFrameNs = now
-            val rm = GlassConfig.isReducedMotion()
-            val sp = if (closing) GlassSprings.QUICK_POPUP_CLOSE else GlassSprings.QUICK_POPUP_OPEN
-            val m1 = progressSpring.step(target, sp, dt, rm)
-            val m2 = edgeSpring.step(target, if (closing) sp else growEdgeParams, dt, rm)
-            val m3 = sizeSpring.step(target, if (closing) sp else growSizeParams, dt, rm)
-
-            val t = progressSpring.x.coerceIn(0f, 1.08f)
-            val tc = t.coerceIn(0f, 1f)
-
-            when (opening) {
-                GlassPopupOpening.STRETCH -> {
-                    val dir = if (openBelow) 1f else -1f
-                    val sag = if (!closing && tc < 0.72f) sin(tc / 0.72f * Math.PI).toFloat() * dp(3.2f) else 0f
-                    anchorView.translationY = dir * sag
-                    contentView.alpha = ((tc - 0.25f) / 0.45f).coerceIn(0f, 1f)
-                    contentView.scaleX = 0.94f + 0.06f * t.coerceIn(0f, 1.03f)
-                    contentView.scaleY = 0.94f + 0.06f * t.coerceIn(0f, 1.03f)
-                }
-                GlassPopupOpening.MORPH -> {
-                    // Trigger unfolds into the popover (`glass-popover.tsx`: trigger hides & spells back on close)
-                    anchorView.alpha = (1f - tc * 3.0f).coerceIn(0f, 1f)
-                    contentView.alpha = ((tc - 0.30f) / 0.55f).coerceIn(0f, 1f)
-                    val s = 0.84f + 0.16f * t.coerceIn(0f, 1.04f)
-                    contentView.scaleX = s
-                    contentView.scaleY = s
-                }
-                GlassPopupOpening.GROW -> {
-                    // Trigger's own glass grows into the menu (`glass-menu.tsx`)
-                    anchorView.alpha = (1f - tc * 3.5f).coerceIn(0f, 1f)
-                    contentView.alpha = ((tc - 0.28f) / 0.52f).coerceIn(0f, 1f)
-                    val s = 0.92f + 0.08f * sizeSpring.x.coerceIn(0f, 1.04f)
-                    contentView.scaleX = s
-                    contentView.scaleY = s
-                }
-            }
-
-            applyStaggeredItemReveal(tc, dt)
-            val itemsStillRevealing = !closing && opening == GlassPopupOpening.STRETCH &&
-                (contentView as? ViewGroup)?.let { revealElapsedSec < minOf(it.childCount, 7) * 0.028f + 0.18f } == true
-
-            invalidate()
-            if (m1 || m2 || m3 || itemsStillRevealing) {
-                postOnAnimation(this)
+                ch.translationY = (1f - ease) * dp(5f)
             } else {
-                animating = false
-                if (closing && !dismissed) {
-                    dismissed = true
-                    restoreAnchorState(triggerReveal = true)
-                    (parent as? ViewGroup)?.removeView(this@GlassPopupOverlay)
-                    previousFocusRef?.get()?.takeIf { it.isAttachedToWindow }?.requestFocus()
-                    onDismissed?.invoke()
-                }
+                ch.alpha = 1f
+                ch.translationY = 0f
             }
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            val hit = Rect()
-            contentView.getHitRect(hit)
-            if (!hit.contains(event.x.toInt(), event.y.toInt())) {
+            contentView.getHitRect(hitRect)
+            if (!hitRect.contains(event.x.toInt(), event.y.toInt())) {
                 dismiss()
                 return true
             }
@@ -356,73 +400,118 @@ internal class GlassPopupOverlay(
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0 || targetRect.isEmpty) return
         val d = resources.displayMetrics.density
-        val t = progressSpring.x.coerceIn(0f, 1.08f)
+        val p = GlassConfig.palette
+        val t = progressSpring.x.coerceIn(0f, 1.06f)
         val tc = t.coerceIn(0f, 1f)
+        if (tc <= 0.01f) return
 
-        val eT = if (opening == GlassPopupOpening.GROW) edgeSpring.x.coerceIn(0f, 1.08f) else t
-        val sT = if (opening == GlassPopupOpening.GROW) sizeSpring.x.coerceIn(0f, 1.08f) else t
+        // 1. Subtle adaptive scrim behind dropdown so busy scrolling cards recede cleanly
+        val scrimMax = if (p.isDark) 84f else 36f
+        scrimPaint.color = Color.argb((scrimMax * tc).toInt().coerceIn(0, 110), 0, 0, 0)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
 
-        val curCx = anchorRect.centerX() + (targetRect.centerX() - anchorRect.centerX()) * eT
-        val curCy = anchorRect.centerY() + (targetRect.centerY() - anchorRect.centerY()) * eT
-        val curW = anchorRect.width() + (targetRect.width() - anchorRect.width()) * sT
-        val curH = anchorRect.height() + (targetRect.height() - anchorRect.height()) * sT
+        // 2. Smoothly animated glass panel bounds expanding cleanly from anchor edge
+        val sx: Float
+        val sy: Float
+        val cx: Float
+        val cy: Float
+        val curW: Float
+        val curH: Float
+        if (opening == GlassPopupOpening.STRETCH) {
+            sx = 0.90f + 0.10f * t.coerceIn(0f, 1.03f)
+            sy = 0.80f + 0.20f * t.coerceIn(0f, 1.03f)
+            val pivX = anchorRect.centerX().coerceIn(targetRect.left, targetRect.right)
+            val pivY = if (openBelow) targetRect.top else targetRect.bottom
+            curW = targetRect.width() * sx
+            curH = targetRect.height() * sy
+            val left = pivX - (pivX - targetRect.left) * sx
+            val top = if (openBelow) pivY else pivY - curH
+            cx = left + curW * 0.5f
+            cy = top + curH * 0.5f
+        } else {
+            val eT = if (opening == GlassPopupOpening.GROW) edgeSpring.x.coerceIn(0f, 1.05f) else t
+            val sT = if (opening == GlassPopupOpening.GROW) sizeSpring.x.coerceIn(0f, 1.05f) else t
+            cx = anchorRect.centerX() + (targetRect.centerX() - anchorRect.centerX()) * eT
+            cy = anchorRect.centerY() + (targetRect.centerY() - anchorRect.centerY()) * eT
+            curW = (anchorRect.width() + (targetRect.width() - anchorRect.width()) * sT).coerceAtLeast(dp(24f))
+            curH = (anchorRect.height() + (targetRect.height() - anchorRect.height()) * sT).coerceAtLeast(dp(24f))
+        }
 
         val hx = (curW * 0.5f).coerceAtLeast(dp(12f))
         val hy = (curH * 0.5f).coerceAtLeast(dp(12f))
+        val cardR = dp(20f).coerceAtMost(minOf(hx, hy))
 
-        // Corner radius: stays pill-round during early morph/grow, then settles into 24dp card corners!
-        val pillR = minOf(hx, hy)
-        val cardR = dp(24f).coerceAtMost(pillR)
-        val cornerBlend = ((tc - 0.45f) / 0.55f).coerceIn(0f, 1f)
-        val bodyR = pillR + (cardR - pillR) * cornerBlend
-
-        // Liquid stretching waist neck between anchor and popup during STRETCH (`tc < 0.74f`, thins & snaps!)
-        if (opening == GlassPopupOpening.STRETCH && tc in 0.03f..0.74f) {
-            val phase = (tc / 0.74f).coerceIn(0f, 1f)
-            val neckStrength = sin(phase * Math.PI).toFloat()
-            val curTop = curCy - hy
-            val curBottom = curCy + hy
-            val ny = if (openBelow) (anchorRect.bottom + curTop) * 0.5f else (anchorRect.top + curBottom) * 0.5f
-            val spanHalfY = (if (openBelow) abs(curTop - anchorRect.bottom) else abs(anchorRect.top - curBottom)) * 0.55f + dp(8f)
-
-            neckDrop[0] = anchorRect.centerX()
-            neckDrop[1] = ny
-            neckDrop[2] = (anchorRect.width() * 0.24f * (1f - phase * 0.72f)).coerceAtLeast(dp(4f)) * neckStrength
-            neckDrop[3] = spanHalfY * neckStrength
-
-            anchorDrop[0] = anchorRect.centerX()
-            anchorDrop[1] = anchorRect.centerY() + anchorView.translationY
-            anchorDrop[2] = anchorRect.width() * 0.36f * (1f - phase * 0.45f)
-            anchorDrop[3] = anchorRect.height() * 0.36f * (1f - phase * 0.45f)
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(anchorView)?.getBackdropPairFor(this)
+                ?: GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
         } else {
-            neckDrop[2] = 0f; neckDrop[3] = 0f
-            anchorDrop[2] = 0f; anchorDrop[3] = 0f
+            null
         }
 
-        val pair = GlassBackdropLayout.findNearest(anchorView)?.getBackdropPairFor(this)
-            ?: GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        // 3. Elevated frosted glass panel via fast fp16 `FAST_FROSTED_AGSL` (zero metaball artifacts!)
+        panelDrawParams.viewWidth = width.toFloat()
+        panelDrawParams.viewHeight = height.toFloat()
+        panelDrawParams.centerX = cx
+        panelDrawParams.centerY = cy
+        panelDrawParams.halfW = hx
+        panelDrawParams.halfH = hy
+        panelDrawParams.stretchX = 1f
+        panelDrawParams.stretchY = 1f
+        panelDrawParams.cornerRadius = cardR
+        panelDrawParams.density = d
+        panelDrawParams.surface = GlassSurface.FROSTED
+        panelDrawParams.material = GlassMaterial.CLEAR
+        panelDrawParams.tintColor = Color.TRANSPARENT
+        panelDrawParams.tintMix = 0f
+        panelDrawParams.setOptics(GlassOptics.FROSTED)
+        panelDrawParams.bevelDp = 12f
+        panelDrawParams.refractionDp = 5f
+        panelDrawParams.frostAmount = 1.0f
+        panelDrawParams.palette = p
+        panelDrawParams.pointerStrength = 0f
+        panelDrawParams.lightMix = 0f
+        panelDrawParams.floating = true
+        panelDrawParams.shadowOffset = 10f
+        panelDrawParams.shadowSoft = 22f
+        panelDrawParams.shadowOpacity = (if (p.isDark) 0.28f else 0.16f) * tc
+        panelDrawParams.backFallbackColor = null
+        panelDrawParams.frostCover = 0f
+        panelDrawParams.squircle = false
+        renderer.drawLens(canvas, panelDrawParams, pair)
 
-        renderer.drawMetaball(
-            canvas = canvas,
-            viewW = width.toFloat(),
-            viewH = height.toFloat(),
-            bodyCx = curCx,
-            bodyCy = curCy,
-            bodyHx = hx,
-            bodyHy = hy,
-            bodyR = bodyR,
-            drop1 = neckDrop,
-            drop2 = anchorDrop,
-            drop3 = emptyDrop,
-            smoothPx = if (opening == GlassPopupOpening.STRETCH) dp(18f) else dp(6f),
-            density = d,
-            surface = GlassSurface.FROSTED,
-            tintColor = Color.TRANSPARENT,
-            tintMix = 0f,
-            pointerX = curCx,
-            pointerY = curCy,
-            pointerStrength = 0f,
-            pair = pair
-        )
+        // 4. Elevated frosted veil + crisp specular border so option text never clashes with cards underneath
+        panelRect.set(cx - hx, cy - hy, cx + hx, cy + hy)
+        boostFillPaint.color = if (p.isDark) {
+            withAlpha(ELEVATED_DARK_SURFACE, 0.72f * tc)
+        } else {
+            withAlpha(Color.WHITE, 0.76f * tc)
+        }
+        canvas.drawRoundRect(panelRect, cardR, cardR, boostFillPaint)
+
+        rimStrokePaint.strokeWidth = dp(1f).coerceAtLeast(1f)
+        rimStrokePaint.color = if (p.isDark) {
+            withAlpha(Color.WHITE, 0.16f * tc)
+        } else {
+            withAlpha(Color.BLACK, 0.08f * tc)
+        }
+        canvas.drawRoundRect(panelRect, cardR, cardR, rimStrokePaint)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        if (!targetRect.isEmpty) {
+            val r = dp(20f)
+            panelClipPath.reset()
+            panelClipPath.addRoundRect(targetRect, r, r, Path.Direction.CW)
+            canvas.save()
+            canvas.clipPath(panelClipPath)
+            super.dispatchDraw(canvas)
+            canvas.restore()
+        } else {
+            super.dispatchDraw(canvas)
+        }
+    }
+
+    companion object {
+        private const val ELEVATED_DARK_SURFACE = 0xFF1A1D24.toInt()
     }
 }

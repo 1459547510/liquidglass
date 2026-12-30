@@ -224,12 +224,8 @@ class GlassCheckbox @JvmOverloads constructor(
         val boxR = if (circular) boxHalf else boxHalf * 0.60f
         val capR = if (circular) capBaseHalf else capBaseHalf * 0.60f
 
+        val useAgsl = renderer.isUsingAgsl && canvas.isHardwareAccelerated
         val texW = dp(50f).toInt().coerceAtMost(width)
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        val gen = pair?.generation ?: -1L
-        getLocationInWindow(locTmp)
-        val lx = locTmp[0]
-        val ly = locTmp[1]
 
         // 1. Recessed box + animated accent fill + self-drawing checkmark painted BENEATH the clear glass cap!
         val drawBoxContent = { target: Canvas ->
@@ -257,34 +253,41 @@ class GlassCheckbox @JvmOverloads constructor(
             }
         }
 
-        if (capBmp == null || capKeyW != texW || capKeyH != height ||
-            capKeyCk != ck || capKeyCircular != circular ||
-            capKeyAccent != accentColor || capKeyDark != p.isDark ||
-            capKeyGen != gen || capKeyLocX != lx || capKeyLocY != ly
-        ) {
-            if (capBmp == null || capBmp?.width != texW || capBmp?.height != height) {
-                val b = Bitmap.createBitmap(texW, height, Bitmap.Config.ARGB_8888)
-                capBmp = b
-                capCanvas = Canvas(b)
-                capShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        if (useAgsl) {
+            val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+            val gen = pair?.generation ?: -1L
+            getLocationInWindow(locTmp)
+            val lx = locTmp[0]
+            val ly = locTmp[1]
+            if (capBmp == null || capKeyW != texW || capKeyH != height ||
+                capKeyCk != ck || capKeyCircular != circular ||
+                capKeyAccent != accentColor || capKeyDark != p.isDark ||
+                capKeyGen != gen || capKeyLocX != lx || capKeyLocY != ly
+            ) {
+                if (capBmp == null || capBmp?.width != texW || capBmp?.height != height) {
+                    val b = Bitmap.createBitmap(texW, height, Bitmap.Config.ARGB_8888)
+                    capBmp = b
+                    capCanvas = Canvas(b)
+                    capShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                }
+                val cc = capCanvas ?: return
+                capBmp?.eraseColor(p.surface)
+                if (pair != null) {
+                    backdropPaint.shader = pair.sharp
+                    cc.drawRect(0f, 0f, texW.toFloat(), height.toFloat(), backdropPaint)
+                    backdropPaint.shader = null
+                }
+                drawBoxContent(cc)
+                capKeyW = texW
+                capKeyH = height
+                capKeyCk = ck
+                capKeyCircular = circular
+                capKeyAccent = accentColor
+                capKeyDark = p.isDark
+                capKeyGen = gen
+                capKeyLocX = lx
+                capKeyLocY = ly
             }
-            val cc = capCanvas ?: return
-            capBmp?.eraseColor(p.surface)
-            if (pair != null) {
-                backdropPaint.shader = pair.sharp
-                cc.drawRect(0f, 0f, texW.toFloat(), height.toFloat(), backdropPaint)
-                backdropPaint.shader = null
-            }
-            drawBoxContent(cc)
-            capKeyW = texW
-            capKeyH = height
-            capKeyCk = ck
-            capKeyCircular = circular
-            capKeyAccent = accentColor
-            capKeyDark = p.isDark
-            capKeyGen = gen
-            capKeyLocX = lx
-            capKeyLocY = ly
         }
         // Also paint recessed box directly onto canvas before overhanging lens so outer anti-aliased edge blends cleanly
         drawBoxContent(canvas)
@@ -321,7 +324,7 @@ class GlassCheckbox @JvmOverloads constructor(
                 shadowOpacity = if (p.isDark) 0.16f else 0.07f,
                 backFallbackColor = p.surface
             ),
-            capShader
+            if (useAgsl) capShader else null
         )
 
         // Keep the mark below the lens on both rendering paths.

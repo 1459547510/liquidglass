@@ -12,12 +12,15 @@ import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import dev.liquidglass.core.GlassBackdropLayout
+import dev.liquidglass.core.GlassChoreographerTicker
 import dev.liquidglass.core.GlassConfig
-import dev.liquidglass.core.GlassDrawParams
+import dev.liquidglass.core.GlassMaterial
 import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticTick
@@ -41,26 +44,19 @@ class GlassTabs @JvmOverloads constructor(
     var options: List<String> = listOf("Day", "Week", "Month", "Year")
         set(value) {
             field = value.ifEmpty { listOf("Tab") }
-            selectedIndex = selectedIndex.coerceIn(0, field.lastIndex)
-            posSpring.snap(selectedIndex.toFloat())
+            val clamped = selectedIndexField.coerceIn(0, field.lastIndex)
+            selectedIndexField = clamped
+            posSpring.snap(clamped.toFloat())
             requestLayout()
             invalidate()
         }
 
-    var selectedIndex: Int = 0
+    private var selectedIndexField: Int = 0
+
+    var selectedIndex: Int
+        get() = selectedIndexField
         set(value) {
-            val next = value.coerceIn(0, maxOf(0, options.lastIndex))
-            if (field != next) {
-                field = next
-                if (!isAttachedToWindow || GlassConfig.isReducedMotion()) {
-                    posSpring.snap(next.toFloat())
-                    liftSpring.snap(0f)
-                    invalidate()
-                } else {
-                    scheduleTick()
-                }
-                onSelectionChanged?.invoke(next, options[next])
-            }
+            select(value, notify = true)
         }
 
     private var surfaceOverride: GlassSurface? = null
@@ -74,6 +70,7 @@ class GlassTabs @JvmOverloads constructor(
     var onSelectionChanged: ((index: Int, label: String) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val lensDrawParams = MutableGlassDrawParams()
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -84,9 +81,11 @@ class GlassTabs @JvmOverloads constructor(
     }
     private val trackRect = RectF()
     private val pillRect = RectF()
-    private var sceneBmp: Bitmap? = null
-    private var sceneCanvas: Canvas? = null
-    private var sceneShader: BitmapShader? = null
+    // Ping-pong 2-slot scene buffers (API 33+ only) so HWUI RenderThread never stalls mid-frame
+    private var sceneBmps: Array<Bitmap>? = null
+    private var sceneCanvases: Array<Canvas>? = null
+    private var scenePairs: Array<GlassBackdropLayout.BackdropPair>? = null
+    private var sceneSlot = 0
 
     private val posSpring = SpringState(0f, 0f)
     private val liftSpring = SpringState(0f, 0f) // 0 = resting pill, 1 = lifted clear refractive lens
@@ -97,8 +96,17 @@ class GlassTabs @JvmOverloads constructor(
     private var downIdx = 0
     private var dragTarget = 0f
     private var lastHapticIdx = -1
-    private var animating = false
-    private var lastFrameNs = 0L
+
+    private val ticker = GlassChoreographerTicker { dt, _ ->
+        val rm = GlassConfig.isReducedMotion()
+        val targetPos = if (dragging) dragTarget else selectedIndex.toFloat()
+        val m1 = posSpring.step(targetPos, if (dragging) GlassSprings.DRAG else GlassSprings.SLIDE, dt, rm)
+        val traveling = !dragging && abs(posSpring.x - targetPos) > 0.06f
+        val liftGoal = if (dragging || traveling || (pressed && downIdx == selectedIndex)) 1f else 0f
+        val m2 = liftSpring.step(liftGoal, GlassSprings.PRESS, dt, rm)
+        invalidate()
+        m1 || m2 || traveling
+    }
 
     private val holdRunnable = Runnable {
         if (pressed && !dragging) {
@@ -126,51 +134,31 @@ class GlassTabs @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         GlassConfig.removeThemeListener(themeListener)
         removeCallbacks(holdRunnable)
-        sceneBmp = null
-        sceneCanvas = null
-        sceneShader = null
-        animating = false
+        ticker.stop()
+        sceneBmps = null
+        sceneCanvases = null
+        scenePairs = null
         super.onDetachedFromWindow()
     }
 
     fun select(index: Int, notify: Boolean = true) {
         val next = index.coerceIn(0, maxOf(0, options.lastIndex))
-        if (notify) {
-            selectedIndex = next
-        } else {
-            selectedIndex = next
-            if (!isAttachedToWindow) posSpring.snap(next.toFloat())
+        val changed = selectedIndexField != next
+        selectedIndexField = next
+        if (!isAttachedToWindow || GlassConfig.isReducedMotion()) {
+            posSpring.snap(next.toFloat())
+            liftSpring.snap(0f)
+            invalidate()
+        } else if (changed) {
+            scheduleTick()
         }
-        if (isAttachedToWindow) scheduleTick()
+        if (changed && notify) {
+            onSelectionChanged?.invoke(next, options[next])
+        }
     }
 
     private fun scheduleTick() {
-        if (!animating) {
-            animating = true
-            lastFrameNs = 0L
-            postOnAnimation(tick)
-        }
-    }
-
-    private val tick = object : Runnable {
-        override fun run() {
-            val now = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 1f / 60f else ((now - lastFrameNs) / 1e9f).coerceIn(0f, 1f / 30f)
-            lastFrameNs = now
-            val rm = GlassConfig.isReducedMotion()
-            val targetPos = if (dragging) dragTarget else selectedIndex.toFloat()
-            val m1 = posSpring.step(targetPos, if (dragging) GlassSprings.DRAG else GlassSprings.SLIDE, dt, rm)
-            val traveling = !dragging && abs(posSpring.x - targetPos) > 0.06f
-            val liftGoal = if (dragging || traveling || (pressed && downIdx == selectedIndex)) 1f else 0f
-            val m2 = liftSpring.step(liftGoal, GlassSprings.PRESS, dt, rm)
-            invalidate()
-            if (m1 || m2 || pressed || dragging) {
-                postOnAnimation(this)
-            } else {
-                animating = false
-                lastFrameNs = 0L
-            }
-        }
+        ticker.start()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -279,16 +267,31 @@ class GlassTabs @JvmOverloads constructor(
         val lensHh = baseHh * swellH
 
         val lensActive = pc > 0.015f
+        val useAgsl = renderer.isUsingAgsl && canvas.isHardwareAccelerated
+        val useOffscreen = lensActive && useAgsl
         val sc: Canvas
-        if (lensActive) {
-            if (sceneBmp == null || sceneBmp?.width != width || sceneBmp?.height != height) {
-                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                sceneBmp = b
-                sceneCanvas = Canvas(b)
-                sceneShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        var activeBmp: Bitmap? = null
+        var activePair: GlassBackdropLayout.BackdropPair? = null
+        if (useOffscreen) {
+            val existing = sceneBmps
+            if (existing == null || existing[0].width != width || existing[0].height != height) {
+                val b0 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val b1 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val s0 = BitmapShader(b0, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val s1 = BitmapShader(b1, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                sceneBmps = arrayOf(b0, b1)
+                sceneCanvases = arrayOf(Canvas(b0), Canvas(b1))
+                scenePairs = arrayOf(
+                    GlassBackdropLayout.BackdropPair(s0, s0, isFullScreen = false),
+                    GlassBackdropLayout.BackdropPair(s1, s1, isFullScreen = false)
+                )
+                sceneSlot = 0
             }
-            sc = sceneCanvas ?: return
-            sceneBmp?.eraseColor(Color.TRANSPARENT)
+            sceneSlot = (sceneSlot + 1) and 1
+            activeBmp = sceneBmps?.get(sceneSlot)
+            activePair = scenePairs?.get(sceneSlot)
+            sc = sceneCanvases?.get(sceneSlot) ?: return
+            activeBmp?.eraseColor(Color.TRANSPARENT)
         } else {
             sc = canvas
         }
@@ -310,7 +313,7 @@ class GlassTabs @JvmOverloads constructor(
         if (pillAlpha > 0.01f) {
             pillRect.set(lensCx - baseHw, lensCy - baseHh, lensCx + baseHw, lensCy + baseHh)
             if (isLiquid) {
-                pillPaint.color = withAlpha(if (p.isDark) Color.parseColor("#3E4047") else Color.WHITE, pillAlpha)
+                pillPaint.color = withAlpha(if (p.isDark) LIQUID_DARK_PILL else Color.WHITE, pillAlpha)
             } else {
                 pillPaint.color = withAlpha(Color.BLACK, (if (p.isDark) 0.34f else 0.075f) * pillAlpha)
             }
@@ -321,61 +324,91 @@ class GlassTabs @JvmOverloads constructor(
         val fm = textPaint.fontMetrics
         val baseY = lensCy - (fm.ascent + fm.descent) * 0.5f
         textPaint.color = p.textMuted
-        options.forEachIndexed { i, label ->
+        for (i in options.indices) {
             val cx = padX + segW * (i + 0.5f)
-            sc.drawText(label, cx, baseY, textPaint)
+            sc.drawText(options[i], cx, baseY, textPaint)
         }
-        sc.save()
-        sc.clipRect(
-            lensCx - lensHw * stretchX,
-            lensCy - lensHh * stretchY,
-            lensCx + lensHw * stretchX,
-            lensCy + lensHh * stretchY
-        )
-        textPaint.color = p.text
-        options.forEachIndexed { i, label ->
-            val cx = padX + segW * (i + 0.5f)
-            sc.drawText(label, cx, baseY, textPaint)
+        if (useOffscreen || !lensActive) {
+            sc.save()
+            sc.clipRect(
+                lensCx - lensHw * stretchX,
+                lensCy - lensHh * stretchY,
+                lensCx + lensHw * stretchX,
+                lensCy + lensHh * stretchY
+            )
+            textPaint.color = p.text
+            for (i in options.indices) {
+                val cx = padX + segW * (i + 0.5f)
+                sc.drawText(options[i], cx, baseY, textPaint)
+            }
+            sc.restore()
         }
-        sc.restore()
 
-        // 4. When lifted/traveling, blit scene & render the overhanging magnifying refractive lens (no unrefracted overlay text!)
+        // 4. When lifted/traveling, blit scene & render the overhanging magnifying refractive lens
         if (lensActive) {
-            sceneBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-            val optics = GlassOptics.LENS_CAPSULE.copy(
-                bevelDp = 12f + 10f * pc,
-                refractionDp = (4f + 18f * pc) * pc,
-                magnification = 0.12f * pc,
-                dispersion = 0.24f * pc,
-                frostAmount = 0f,
-                blurPx = 0f,
-                rimIntensity = 0.85f * pc
-            )
-            renderer.drawLens(
-                canvas,
-                GlassDrawParams(
-                    viewWidth = width.toFloat(),
-                    viewHeight = height.toFloat(),
-                    centerX = lensCx,
-                    centerY = lensCy,
-                    halfW = lensHw,
-                    halfH = lensHh,
-                    stretchX = stretchX,
-                    stretchY = stretchY,
-                    cornerRadius = lensHh,
-                    density = d,
-                    surface = GlassSurface.CLEAR,
-                    optics = optics,
-                    palette = p,
-                    pointerStrength = pc * 0.10f,
-                    pointerRadius = lensHw * 1.4f,
-                    shadowOffset = 4f * pc,
-                    shadowSoft = 8f * pc,
-                    shadowOpacity = (if (p.isDark) 0.16f else 0.08f) * pc,
-                    backFallbackColor = if (p.isDark) Color.parseColor("#22242A") else Color.parseColor("#F3F4F7")
-                ),
-                sceneShader
-            )
+            if (useOffscreen) {
+                activeBmp?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+            }
+            lensDrawParams.viewWidth = width.toFloat()
+            lensDrawParams.viewHeight = height.toFloat()
+            lensDrawParams.centerX = lensCx
+            lensDrawParams.centerY = lensCy
+            lensDrawParams.halfW = lensHw
+            lensDrawParams.halfH = lensHh
+            lensDrawParams.stretchX = stretchX
+            lensDrawParams.stretchY = stretchY
+            lensDrawParams.cornerRadius = lensHh
+            lensDrawParams.density = d
+            lensDrawParams.surface = GlassSurface.CLEAR
+            lensDrawParams.material = GlassMaterial.CLEAR
+            lensDrawParams.tintColor = Color.TRANSPARENT
+            lensDrawParams.tintMix = 0f
+            lensDrawParams.setOptics(GlassOptics.LENS_CAPSULE)
+            lensDrawParams.bevelDp = 12f + 10f * pc
+            lensDrawParams.refractionDp = (4f + 18f * pc) * pc
+            lensDrawParams.magnification = 0.12f * pc
+            lensDrawParams.dispersion = 0.24f * pc
+            lensDrawParams.frostAmount = 0f
+            lensDrawParams.rimIntensity = 0.85f * pc
+            lensDrawParams.palette = p
+            lensDrawParams.pointerX = 0f
+            lensDrawParams.pointerY = 0f
+            lensDrawParams.pointerStrength = pc * 0.10f
+            lensDrawParams.pointerRadius = lensHw * 1.4f
+            lensDrawParams.lightMix = 0f
+            lensDrawParams.shadowOffset = 4f * pc
+            lensDrawParams.shadowSoft = 8f * pc
+            lensDrawParams.shadowOpacity = (if (p.isDark) 0.16f else 0.08f) * pc
+            lensDrawParams.backFallbackColor = if (p.isDark) LENS_FALLBACK_DARK else LENS_FALLBACK_LIGHT
+            lensDrawParams.frostCover = 0f
+            lensDrawParams.floating = false
+            lensDrawParams.squircle = false
+            renderer.drawLens(canvas, lensDrawParams, activePair)
+
+            // On API 26-32 fallback, draw crisp magnified active label cleanly above translucent lens
+            if (!useOffscreen) {
+                canvas.save()
+                canvas.clipRect(
+                    lensCx - lensHw * stretchX,
+                    lensCy - lensHh * stretchY,
+                    lensCx + lensHw * stretchX,
+                    lensCy + lensHh * stretchY
+                )
+                val mag = 1f + 0.08f * pc
+                canvas.scale(mag, mag, lensCx, lensCy)
+                textPaint.color = p.text
+                for (i in options.indices) {
+                    val cx = padX + segW * (i + 0.5f)
+                    canvas.drawText(options[i], cx, baseY, textPaint)
+                }
+                canvas.restore()
+            }
         }
+    }
+
+    companion object {
+        private const val LIQUID_DARK_PILL = 0xFF3E4047.toInt()
+        private const val LENS_FALLBACK_DARK = 0xFF22242A.toInt()
+        private const val LENS_FALLBACK_LIGHT = 0xFFF3F4F7.toInt()
     }
 }
