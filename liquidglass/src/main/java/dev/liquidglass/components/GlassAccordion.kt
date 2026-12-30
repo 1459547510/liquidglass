@@ -11,6 +11,7 @@ import android.text.TextPaint
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import dev.liquidglass.core.GlassBackdropLayout
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassDrawParams
@@ -25,6 +26,7 @@ import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassHapticClick
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
+import kotlin.math.hypot
 
 data class GlassAccordionItem(val title: String, val body: String)
 
@@ -113,8 +115,12 @@ class GlassAccordion @JvmOverloads constructor(
     }
     private val closeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var springs = MutableList(items.size) { SpringState(if (it == expandedIndex) 1f else 0f, 0f) }
     private val itemHitRects = mutableListOf<RectF>()
+    private var downIdx = -1
+    private var downX = 0f
+    private var downY = 0f
     private var cachedLayouts: Array<StaticLayout> = emptyArray()
     private var cachedLayoutWidth = -1
     private var animating = false
@@ -204,18 +210,38 @@ class GlassAccordion @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            val x = event.x
-            val y = event.y
-            itemHitRects.forEachIndexed { i, rect ->
-                if (rect.contains(x, y)) {
-                    expandedIndex = if (expandedIndex == i) -1 else i
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val x = event.x
+                val y = event.y
+                downIdx = itemHitRects.indexOfFirst { it.contains(x, y) }
+                if (downIdx >= 0) {
+                    downX = x
+                    downY = y
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (downIdx >= 0 && hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) > touchSlop) {
+                    downIdx = -1
+                }
+                return downIdx >= 0
+            }
+            MotionEvent.ACTION_UP -> {
+                val idx = downIdx
+                downIdx = -1
+                if (idx >= 0 && idx < itemHitRects.size && itemHitRects[idx].contains(event.x, event.y)) {
+                    expandedIndex = if (expandedIndex == idx) -1 else idx
                     glassHapticClick()
                     return true
                 }
             }
+            MotionEvent.ACTION_CANCEL -> {
+                downIdx = -1
+            }
         }
-        return true
+        return false
     }
 
     override fun onDraw(canvas: Canvas) {

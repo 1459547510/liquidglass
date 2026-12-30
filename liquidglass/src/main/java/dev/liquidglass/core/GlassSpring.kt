@@ -1,5 +1,6 @@
 package dev.liquidglass.core
 
+import android.view.Choreographer
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -160,5 +161,69 @@ object GlassMath {
         val outside = sqrt((maxOf(qx, 0f) * maxOf(qx, 0f) + maxOf(qy, 0f) * maxOf(qy, 0f)).toDouble()).toFloat()
         val inside = minOf(maxOf(qx, qy), 0f)
         return outside + inside - radius
+    }
+}
+
+/**
+ * VSYNC-aligned animation ticker backed by Android's [Choreographer].
+ *
+ * Unlike `View.postOnAnimation(Runnable)` + `System.nanoTime()`, this uses exact hardware VSYNC
+ * `frameTimeNanos` timestamps so springs stay silky-smooth on 60/90/120Hz displays and clamps
+ * large `dt` spikes after a dropped frame (e.g. during page/tab switching) to avoid overshoot
+ * jitter. Automatically detaches cleanly via [stop].
+ */
+class GlassChoreographerTicker(
+    private val maxDtSec: Float = 1f / 30f,
+    private val hitchThresholdSec: Float = 0.042f,
+    private val hitchClampSec: Float = 1f / 45f,
+    private val onFrame: (dtSec: Float, frameTimeNs: Long) -> Boolean
+) {
+    private var running = false
+    private var lastFrameNs = 0L
+
+    val isRunning: Boolean
+        get() = running
+
+    private val callback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            val dt = if (lastFrameNs == 0L) {
+                1f / 60f
+            } else {
+                val raw = (frameTimeNanos - lastFrameNs) / 1e9f
+                when {
+                    raw <= 0f -> 1f / 120f
+                    raw > hitchThresholdSec -> hitchClampSec
+                    else -> raw.coerceAtMost(maxDtSec)
+                }
+            }
+            lastFrameNs = frameTimeNanos
+            val keepGoing = onFrame(dt, frameTimeNanos)
+            if (keepGoing && running) {
+                Choreographer.getInstance().postFrameCallback(this)
+            } else {
+                running = false
+                lastFrameNs = 0L
+            }
+        }
+    }
+
+    fun start() {
+        if (!running) {
+            running = true
+            lastFrameNs = 0L
+            Choreographer.getInstance().postFrameCallback(callback)
+        }
+    }
+
+    fun stop() {
+        if (running) {
+            running = false
+            lastFrameNs = 0L
+            try {
+                Choreographer.getInstance().removeFrameCallback(callback)
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

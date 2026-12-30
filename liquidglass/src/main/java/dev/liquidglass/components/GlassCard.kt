@@ -23,11 +23,22 @@ class GlassCard @JvmOverloads constructor(
         cornerRadiusDp = 28f
         glassSurface = GlassSurface.FROSTED
         glassMaterial = GlassMaterial.CLEAR
-        shadowOffsetDp = 8f
-        shadowSoftDp = 12f
+        // Analytic rounded-box SDF (zero atan/finite-diff squircle overhead during 120Hz list scrolling!)
+        squircleCorners = false
+        shadowOffsetDp = 6f
+        shadowSoftDp = 10f
         shadowOpacity = 0.06f
-        val p = dpPx(20f)
-        setPadding(p, p, p, p)
+        // Account for 6dp shadowInsetDp gutter so visual inner padding defaults to a comfortable 16x14dp
+        setContentPadding(dpPx(16f), dpPx(14f), dpPx(16f), dpPx(14f))
+    }
+
+    /**
+     * Sets visible inner padding inside the drawn glass rim (automatically adding [shadowInsetDp]
+     * on all 4 sides so content never crowds the curved glass edge).
+     */
+    fun setContentPadding(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) {
+        val gutter = dpPx(shadowInsetDp)
+        setPadding(leftPx + gutter, topPx + gutter, rightPx + gutter, bottomPx + gutter)
     }
 
     fun setTint(color: Int, mix: Float = 0.25f) {

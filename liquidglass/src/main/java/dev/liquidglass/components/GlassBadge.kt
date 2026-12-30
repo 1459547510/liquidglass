@@ -14,10 +14,11 @@ import android.util.AttributeSet
 import android.view.View
 import dev.liquidglass.core.GlassBackdropLayout
 import dev.liquidglass.core.GlassConfig
-import dev.liquidglass.core.GlassDrawParams
+import dev.liquidglass.core.GlassMaterial
 import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.glassSp
 import dev.liquidglass.core.withAlpha
@@ -72,6 +73,7 @@ class GlassBadge @JvmOverloads constructor(
         }
 
     private val renderer = GlassRenderer()
+    private val drawParams = MutableGlassDrawParams()
     private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tintFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -95,9 +97,10 @@ class GlassBadge @JvmOverloads constructor(
     private var baseLocX = Int.MIN_VALUE
     private var baseLocY = Int.MIN_VALUE
 
-    private var flowBitmap: Bitmap? = null
-    private var flowCanvas: Canvas? = null
-    private var flowShader: BitmapShader? = null
+    private var flowBitmaps: Array<Bitmap>? = null
+    private var flowCanvases: Array<Canvas>? = null
+    private var flowPairs: Array<GlassBackdropLayout.BackdropPair>? = null
+    private var flowSlot = 0
     private var scrollX = 0f
     private var running = false
     private var lastFrameNs = 0L
@@ -119,9 +122,9 @@ class GlassBadge @JvmOverloads constructor(
         baseBmp = null
         baseCanvas = null
         baseGen = Long.MIN_VALUE
-        flowBitmap = null
-        flowCanvas = null
-        flowShader = null
+        flowBitmaps = null
+        flowCanvases = null
+        flowPairs = null
         super.onDetachedFromWindow()
     }
 
@@ -184,58 +187,10 @@ class GlassBadge @JvmOverloads constructor(
         val hw = ((width - inset * 2f) * 0.5f).coerceAtLeast(1f)
         val hh = ((height - inset * 2f) * 0.5f).coerceAtLeast(1f)
 
-        if (flowBitmap == null || flowBitmap?.width != width || flowBitmap?.height != height) {
-            val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            flowBitmap = b
-            flowCanvas = Canvas(b)
-            flowShader = BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        }
-        val fc = flowCanvas ?: return
-        flowBitmap?.eraseColor(p.surface)
-
-        // 1-2. Cache static blurred backdrop + tint overlay; blit on marquee frames instead of re-rasterizing BitmapShader!
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        val gen = pair?.generation ?: -1L
         val mix = tintMix.coerceIn(0f, 1f)
-        getLocationInWindow(locTmp)
-        val lx = locTmp[0]
-        val ly = locTmp[1]
-        if (baseBmp == null || baseW != width || baseH != height ||
-            baseDark != p.isDark || baseTintColor != tintColor ||
-            baseTintMix != mix || baseGen != gen ||
-            baseLocX != lx || baseLocY != ly
-        ) {
-            if (baseBmp == null || baseW != width || baseH != height) {
-                val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                baseBmp = b
-                baseCanvas = Canvas(b)
-            }
-            val bc = baseCanvas ?: return
-            baseBmp?.eraseColor(p.surface)
-            if (pair != null) {
-                backdropPaint.shader = pair.frost
-                bc.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdropPaint)
-                backdropPaint.shader = null
-            }
-            if (mix > 0.01f && tintColor != Color.TRANSPARENT) {
-                tintFillPaint.color = withAlpha(tintColor, mix)
-                bc.drawRect(0f, 0f, width.toFloat(), height.toFloat(), tintFillPaint)
-            }
-            baseW = width
-            baseH = height
-            baseDark = p.isDark
-            baseTintColor = tintColor
-            baseTintMix = mix
-            baseGen = gen
-            baseLocX = lx
-            baseLocY = ly
-        }
-        baseBmp?.let { fc.drawBitmap(it, 0f, 0f, null) }
-
-        // 3. Draw flowing text + 4dp square dot (`glass-badge.tsx:182-193`)
         val fg = if (mix >= 0.45f) {
             val lum = (0.299 * Color.red(tintColor) + 0.587 * Color.green(tintColor) + 0.114 * Color.blue(tintColor)) / 255.0
-            if (lum > 0.66) Color.parseColor("#1D1D1F") else Color.WHITE
+            if (lum > 0.66) DARK_INK else Color.WHITE
         } else {
             p.text
         }
@@ -248,55 +203,105 @@ class GlassBadge @JvmOverloads constructor(
         val dotSz = dp(3.2f)
         val cy = height * 0.5f
 
-        val paintMarqueeInto = { target: Canvas ->
-            if (marquee && !GlassConfig.isReducedMotion()) {
-                val offset = scrollX % stepW
-                var x = -offset - stepW
-                while (x < width + stepW) {
-                    target.drawText(text, x + dp(7f), baseY, textPaint)
-                    target.drawRect(x - dotSz * 0.5f, cy - dotSz * 0.5f, x + dotSz * 0.5f, cy + dotSz * 0.5f, dotPaint)
-                    x += stepW
-                }
-            } else {
-                target.drawText(text, (width - wordW) * 0.5f, baseY, textPaint)
+        val useAgsl = renderer.isUsingAgsl && canvas.isHardwareAccelerated
+        var activeFlowPair: GlassBackdropLayout.BackdropPair? = null
+
+        if (useAgsl) {
+            val existing = flowBitmaps
+            if (existing == null || existing[0].width != width || existing[0].height != height) {
+                val b0 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val b1 = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val s0 = BitmapShader(b0, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val s1 = BitmapShader(b1, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                flowBitmaps = arrayOf(b0, b1)
+                flowCanvases = arrayOf(Canvas(b0), Canvas(b1))
+                flowPairs = arrayOf(
+                    GlassBackdropLayout.BackdropPair(s0, s0, isFullScreen = false),
+                    GlassBackdropLayout.BackdropPair(s1, s1, isFullScreen = false)
+                )
+                flowSlot = 0
             }
+            flowSlot = (flowSlot + 1) and 1
+            val activeFlowBmp = flowBitmaps?.get(flowSlot) ?: return
+            val fc = flowCanvases?.get(flowSlot) ?: return
+            activeFlowPair = flowPairs?.get(flowSlot)
+            activeFlowBmp.eraseColor(p.surface)
+
+            // 1-2. Cache static blurred backdrop + tint overlay; blit on marquee frames instead of re-rasterizing BitmapShader!
+            val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+            val gen = pair?.generation ?: -1L
+            getLocationInWindow(locTmp)
+            val lx = locTmp[0]
+            val ly = locTmp[1]
+            if (baseBmp == null || baseW != width || baseH != height ||
+                baseDark != p.isDark || baseTintColor != tintColor ||
+                baseTintMix != mix || baseGen != gen ||
+                baseLocX != lx || baseLocY != ly
+            ) {
+                if (baseBmp == null || baseW != width || baseH != height) {
+                    val b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    baseBmp = b
+                    baseCanvas = Canvas(b)
+                }
+                val bc = baseCanvas ?: return
+                baseBmp?.eraseColor(p.surface)
+                if (pair != null) {
+                    backdropPaint.shader = pair.frost
+                    bc.drawRect(0f, 0f, width.toFloat(), height.toFloat(), backdropPaint)
+                    backdropPaint.shader = null
+                }
+                if (mix > 0.01f && tintColor != Color.TRANSPARENT) {
+                    tintFillPaint.color = withAlpha(tintColor, mix)
+                    bc.drawRect(0f, 0f, width.toFloat(), height.toFloat(), tintFillPaint)
+                }
+                baseW = width
+                baseH = height
+                baseDark = p.isDark
+                baseTintColor = tintColor
+                baseTintMix = mix
+                baseGen = gen
+                baseLocX = lx
+                baseLocY = ly
+            }
+            baseBmp?.let { fc.drawBitmap(it, 0f, 0f, null) }
+            drawMarqueeText(fc, baseY, wordW, stepW, dotSz, cy)
         }
-        paintMarqueeInto(fc)
 
         // 4. Refract through curved clear glass drop (`refract = 22 * OPTICS`, `magnify = 0.10`, `dispersion = 0.12`)
-        renderer.drawLens(
-            canvas,
-            GlassDrawParams(
-                viewWidth = width.toFloat(),
-                viewHeight = height.toFloat(),
-                centerX = width * 0.5f,
-                centerY = cy,
-                halfW = hw,
-                halfH = hh,
-                cornerRadius = hh,
-                density = d,
-                surface = GlassSurface.CLEAR,
-                tintColor = Color.TRANSPARENT,
-                tintMix = 0f,
-                optics = GlassOptics.CLEAR.copy(
-                    bevelDp = 7f,
-                    refractionDp = 4.2f,
-                    magnification = 0.06f,
-                    dispersion = 0.14f,
-                    frostAmount = 0f,
-                    blurPx = 0f
-                ),
-                palette = p,
-                shadowOffset = 3f,
-                shadowSoft = 5f,
-                shadowOpacity = if (p.isDark) 0.16f else 0.08f,
-                backFallbackColor = p.surface
-            ),
-            flowShader
-        )
+        drawParams.viewWidth = width.toFloat()
+        drawParams.viewHeight = height.toFloat()
+        drawParams.centerX = width * 0.5f
+        drawParams.centerY = cy
+        drawParams.halfW = hw
+        drawParams.halfH = hh
+        drawParams.stretchX = 1f
+        drawParams.stretchY = 1f
+        drawParams.cornerRadius = hh
+        drawParams.density = d
+        drawParams.surface = GlassSurface.CLEAR
+        drawParams.material = GlassMaterial.CLEAR
+        drawParams.tintColor = Color.TRANSPARENT
+        drawParams.tintMix = 0f
+        drawParams.setOptics(GlassOptics.CLEAR)
+        drawParams.bevelDp = 7f
+        drawParams.refractionDp = 4.2f
+        drawParams.magnification = 0.06f
+        drawParams.dispersion = 0.14f
+        drawParams.frostAmount = 0f
+        drawParams.palette = p
+        drawParams.pointerStrength = 0f
+        drawParams.lightMix = 0f
+        drawParams.shadowOffset = 3f
+        drawParams.shadowSoft = 5f
+        drawParams.shadowOpacity = if (p.isDark) 0.16f else 0.08f
+        drawParams.backFallbackColor = p.surface
+        drawParams.frostCover = 0f
+        drawParams.floating = false
+        drawParams.squircle = false
+        renderer.drawLens(canvas, drawParams, activeFlowPair)
 
-        // API 26–32 fallback: clip crisp text directly inside tinted capsule
-        if (!renderer.isUsingAgsl) {
+        // API 26–32 fallback: clip crisp text directly inside tinted capsule (zero offscreen bitmaps!)
+        if (!useAgsl) {
             fallbackClip.reset()
             fallbackClip.addRoundRect(inset, inset, width - inset, height - inset, hh, hh, Path.Direction.CW)
             canvas.save()
@@ -305,8 +310,27 @@ class GlassBadge @JvmOverloads constructor(
                 tintFillPaint.color = withAlpha(tintColor, mix)
                 canvas.drawRect(inset, inset, width - inset, height - inset, tintFillPaint)
             }
-            paintMarqueeInto(canvas)
+            drawMarqueeText(canvas, baseY, wordW, stepW, dotSz, cy)
             canvas.restore()
         }
+    }
+
+    private fun drawMarqueeText(target: Canvas, baseY: Float, wordW: Float, stepW: Float, dotSz: Float, cy: Float) {
+        if (marquee && !GlassConfig.isReducedMotion()) {
+            val offset = scrollX % stepW
+            var x = -offset - stepW
+            val pad = dp(7f)
+            while (x < width + stepW) {
+                target.drawText(text, x + pad, baseY, textPaint)
+                target.drawRect(x - dotSz * 0.5f, cy - dotSz * 0.5f, x + dotSz * 0.5f, cy + dotSz * 0.5f, dotPaint)
+                x += stepW
+            }
+        } else {
+            target.drawText(text, (width - wordW) * 0.5f, baseY, textPaint)
+        }
+    }
+
+    companion object {
+        private const val DARK_INK = 0xFF1D1D1F.toInt()
     }
 }

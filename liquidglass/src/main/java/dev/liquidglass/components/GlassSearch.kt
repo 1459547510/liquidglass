@@ -3,12 +3,15 @@ package dev.liquidglass.components
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import dev.liquidglass.core.GlassBackdropLayout
@@ -16,13 +19,18 @@ import dev.liquidglass.core.GlassBudSpec
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassIconType
 import dev.liquidglass.core.GlassIcons
+import dev.liquidglass.core.GlassMaterial
+import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
 import dev.liquidglass.core.glassHapticClick
+import dev.liquidglass.core.withAlpha
+import kotlin.math.hypot
 
 /**
  * `GlassSearch` (Find) — matches `glass-search.tsx`:
@@ -58,6 +66,9 @@ class GlassSearch @JvmOverloads constructor(
     var onActionDropletClicked: ((index: Int) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val restDrawParams = MutableGlassDrawParams()
+    private val pressHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val drop1 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop2 = floatArrayOf(0f, 0f, 0f, 0f)
     private val drop3 = floatArrayOf(0f, 0f, 0f, 0f)
@@ -73,6 +84,11 @@ class GlassSearch @JvmOverloads constructor(
     private var animating = false
     private var lastFrameNs = 0L
     private var lastAppliedRightMargin = -1
+    private var lastBodyRightX = 0f
+    private var pressedDroplet = -1
+    private var pressedBody = false
+    private var downX = 0f
+    private var downY = 0f
     private val dropletIcons = listOf(GlassIconType.SPARKLE, GlassIconType.SLIDERS, GlassIconType.CLOSE)
 
     private val themeListener: () -> Unit = {
@@ -206,38 +222,136 @@ class GlassSearch @JvmOverloads constructor(
         }
     }
 
+    private fun hitTestDroplet(x: Float, y: Float, radiusMultiplier: Float = 1.38f): Int {
+        val minR = dp(10f)
+        // Prioritize clear droplet (`drop3`) when visible so tapping × while typing is rock-solid
+        if (clearSpring.x > 0.45f && drop3[2] > minR) {
+            val hitR = drop3[2] * radiusMultiplier
+            val dx = x - drop3[0]
+            val dy = y - drop3[1]
+            if (dx * dx + dy * dy <= hitR * hitR) return 2
+        }
+        if (d1Spring.x > 0.45f && drop1[2] > minR) {
+            val hitR = drop1[2] * radiusMultiplier
+            val dx = x - drop1[0]
+            val dy = y - drop1[1]
+            if (dx * dx + dy * dy <= hitR * hitR) return 0
+        }
+        if (d2Spring.x > 0.45f && drop2[2] > minR) {
+            val hitR = drop2[2] * radiusMultiplier
+            val dx = x - drop2[0]
+            val dy = y - drop2[1]
+            if (dx * dx + dy * dy <= hitR * hitR) return 1
+        }
+        return -1
+    }
+
+    private fun isInsideDroplet(idx: Int, x: Float, y: Float, radiusMultiplier: Float): Boolean {
+        val dr = when (idx) {
+            0 -> drop1
+            1 -> drop2
+            2 -> drop3
+            else -> return false
+        }
+        if (dr[2] <= dp(10f)) return false
+        val hitR = dr[2] * radiusMultiplier
+        val dx = x - dr[0]
+        val dy = y - dr[1]
+        return dx * dx + dy * dy <= hitR * hitR
+    }
+
+    private fun focusSearchInput() {
+        editText.requestFocus()
+        editText.setSelection(editText.text?.length ?: 0)
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            val drops = arrayOf(drop1, drop2, drop3)
-            for (i in drops.indices) {
-                val dr = drops[i]
-                if (dr[2] > dp(10f)) {
-                    val dx = ev.x - dr[0]
-                    val dy = ev.y - dr[1]
-                    if (dx * dx + dy * dy <= (dr[2] * 1.35f) * (dr[2] * 1.35f)) return true
-                }
+            val hit = hitTestDroplet(ev.x, ev.y)
+            if (hit >= 0) {
+                pressedDroplet = hit
+                pressedBody = false
+                downX = ev.x
+                downY = ev.y
+                return true
             }
         }
         return super.onInterceptTouchEvent(ev)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            val drops = arrayOf(drop1, drop2, drop3)
-            for (i in drops.indices) {
-                val dr = drops[i]
-                if (dr[2] > dp(10f)) {
-                    val dx = event.x - dr[0]
-                    val dy = event.y - dr[1]
-                    if (dx * dx + dy * dy <= (dr[2] * 1.35f) * (dr[2] * 1.35f)) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val hit = hitTestDroplet(event.x, event.y)
+                if (hit >= 0) {
+                    pressedDroplet = hit
+                    pressedBody = false
+                    downX = event.x
+                    downY = event.y
+                    invalidate()
+                    return true
+                }
+                val inset = dp(8f)
+                val bodyRight = if (lastBodyRightX > inset) lastBodyRightX else (width - inset)
+                if (event.x >= inset && event.x <= bodyRight && event.y >= inset && event.y <= height - inset) {
+                    pressedDroplet = -1
+                    pressedBody = true
+                    downX = event.x
+                    downY = event.y
+                    return true
+                }
+                pressedDroplet = -1
+                pressedBody = false
+                return super.onTouchEvent(event)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pressedDroplet >= 0) {
+                    if (!isInsideDroplet(pressedDroplet, event.x, event.y, 1.65f)) {
+                        pressedDroplet = -1
+                        invalidate()
+                    }
+                    return true
+                }
+                if (pressedBody) {
+                    if (hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) > touchSlop) {
+                        pressedBody = false
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val activeDrop = pressedDroplet
+                val wasBody = pressedBody
+                pressedDroplet = -1
+                pressedBody = false
+                if (activeDrop >= 0) {
+                    invalidate()
+                    if (isInsideDroplet(activeDrop, event.x, event.y, 1.65f)) {
                         glassHapticClick()
-                        if (i == 2) {
+                        if (activeDrop == 2) {
                             editText.setText("")
                         } else {
-                            onActionDropletClicked?.invoke(i)
+                            onActionDropletClicked?.invoke(activeDrop)
                         }
-                        return true
                     }
+                    return true
+                }
+                if (wasBody) {
+                    if (hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) <= touchSlop) {
+                        focusSearchInput()
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                val hadPress = pressedDroplet >= 0 || pressedBody
+                pressedDroplet = -1
+                pressedBody = false
+                if (hadPress) {
+                    invalidate()
+                    return true
                 }
             }
         }
@@ -270,6 +384,7 @@ class GlassSearch @JvmOverloads constructor(
         val p2 = d2Spring.x.coerceIn(0f, 1.08f)
 
         val anchorEnd = inset + bodyW
+        lastBodyRightX = anchorEnd
         drop1[0] = anchorEnd + gap * p1 + dropR * p1
         drop1[1] = cy
         drop1[2] = if (p1 > 0.02f) dropR * (GlassBudSpec.SEED + (1f - GlassBudSpec.SEED) * p1.coerceAtMost(1.04f)) else 0f
@@ -286,29 +401,82 @@ class GlassSearch @JvmOverloads constructor(
         drop3[2] = dropR * c.coerceIn(0f, 1f)
         drop3[3] = drop3[2]
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        renderer.drawMetaball(
-            canvas = canvas,
-            viewW = width.toFloat(),
-            viewH = height.toFloat(),
-            bodyCx = bodyCx,
-            bodyCy = cy,
-            bodyHx = bodyW * 0.5f,
-            bodyHy = r,
-            bodyR = r,
-            drop1 = drop1,
-            drop2 = drop2,
-            drop3 = drop3,
-            smoothPx = fieldH * GlassBudSpec.SOFTNESS,
-            density = d,
-            surface = surface,
-            tintColor = Color.TRANSPARENT,
-            tintMix = 0f,
-            pointerX = bodyCx,
-            pointerY = cy,
-            pointerStrength = 0f,
-            pair = pair
-        )
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        } else {
+            null
+        }
+        val effectiveSurface = surface
+        // Fast fp16 path when at rest (droplets are separated with zero metaball neck!) — avoids running
+        // multi-body METABALL_AGSL on every 120Hz scroll frame!
+        val useFastRestPath = !animating && (effectiveSurface == GlassSurface.FROSTED || effectiveSurface == GlassSurface.HYBRID)
+        if (useFastRestPath) {
+            fun drawRestCapsule(cx: Float, cy: Float, hx: Float, hy: Float, rad: Float) {
+                if (hx <= 0.5f || hy <= 0.5f) return
+                restDrawParams.viewWidth = width.toFloat()
+                restDrawParams.viewHeight = height.toFloat()
+                restDrawParams.centerX = cx
+                restDrawParams.centerY = cy
+                restDrawParams.halfW = hx
+                restDrawParams.halfH = hy
+                restDrawParams.stretchX = 1f
+                restDrawParams.stretchY = 1f
+                restDrawParams.cornerRadius = rad
+                restDrawParams.density = d
+                restDrawParams.surface = effectiveSurface
+                restDrawParams.material = GlassMaterial.CLEAR
+                restDrawParams.tintColor = Color.TRANSPARENT
+                restDrawParams.tintMix = 0f
+                restDrawParams.setOptics(GlassOptics.forSurface(effectiveSurface))
+                restDrawParams.palette = p
+                restDrawParams.pointerStrength = 0f
+                restDrawParams.lightMix = 0f
+                restDrawParams.shadowOffset = 6f
+                restDrawParams.shadowSoft = 5f
+                restDrawParams.shadowOpacity = if (p.isDark) 0.10f else 0.025f
+                restDrawParams.backFallbackColor = null
+                restDrawParams.frostCover = 0f
+                restDrawParams.floating = false
+                restDrawParams.squircle = false
+                renderer.drawLens(canvas, restDrawParams, pair)
+            }
+            drawRestCapsule(bodyCx, cy, bodyW * 0.5f, r, r)
+            if (drop1[2] > 1f) {
+                val s = if (pressedDroplet == 0) 0.92f else 1f
+                drawRestCapsule(drop1[0], drop1[1], drop1[2] * s, drop1[3] * s, drop1[2] * s)
+            }
+            if (drop2[2] > 1f) {
+                val s = if (pressedDroplet == 1) 0.92f else 1f
+                drawRestCapsule(drop2[0], drop2[1], drop2[2] * s, drop2[3] * s, drop2[2] * s)
+            }
+            if (drop3[2] > 1f) {
+                val s = if (pressedDroplet == 2) 0.92f else 1f
+                drawRestCapsule(drop3[0], drop3[1], drop3[2] * s, drop3[3] * s, drop3[2] * s)
+            }
+        } else {
+            renderer.drawMetaball(
+                canvas = canvas,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                bodyCx = bodyCx,
+                bodyCy = cy,
+                bodyHx = bodyW * 0.5f,
+                bodyHy = r,
+                bodyR = r,
+                drop1 = drop1,
+                drop2 = drop2,
+                drop3 = drop3,
+                smoothPx = fieldH * GlassBudSpec.SOFTNESS,
+                density = d,
+                surface = effectiveSurface,
+                tintColor = Color.TRANSPARENT,
+                tintMix = 0f,
+                pointerX = bodyCx,
+                pointerY = cy,
+                pointerStrength = 0f,
+                pair = pair
+            )
+        }
 
         // Magnifier icon inside field
         GlassIcons.draw(canvas, GlassIconType.SEARCH, inset + dp(23f), cy, dp(18f), p.textMuted, dp(2f))
@@ -321,7 +489,12 @@ class GlassSearch @JvmOverloads constructor(
             val out = progs[i]
             val focus = ((out - 0.55f) / 0.44f).coerceIn(0f, 1f)
             if (dr[2] > dp(10f) && focus > 0.02f) {
-                val iconScale = 0.45f + 0.55f * focus
+                val isPressed = pressedDroplet == i
+                if (isPressed) {
+                    pressHighlightPaint.color = withAlpha(if (p.isDark) Color.WHITE else Color.BLACK, if (p.isDark) 0.14f else 0.08f)
+                    canvas.drawCircle(dr[0], dr[1], dr[2] * 0.92f, pressHighlightPaint)
+                }
+                val iconScale = (0.45f + 0.55f * focus) * (if (isPressed) 0.92f else 1f)
                 val col = (p.text and 0x00FFFFFF) or (((focus * 230).toInt()) shl 24)
                 GlassIcons.draw(canvas, dropletIcons[i], dr[0], dr[1], dp(16f) * iconScale, col, dp(1.85f))
             }

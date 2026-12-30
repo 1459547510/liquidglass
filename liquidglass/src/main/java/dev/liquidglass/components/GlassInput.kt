@@ -3,6 +3,7 @@ package dev.liquidglass.components
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -10,19 +11,26 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import dev.liquidglass.core.GlassBackdropLayout
 import dev.liquidglass.core.GlassConfig
 import dev.liquidglass.core.GlassIconType
 import dev.liquidglass.core.GlassIcons
+import dev.liquidglass.core.GlassMaterial
+import dev.liquidglass.core.GlassOptics
 import dev.liquidglass.core.GlassRenderer
 import dev.liquidglass.core.GlassSprings
 import dev.liquidglass.core.GlassSurface
+import dev.liquidglass.core.MutableGlassDrawParams
 import dev.liquidglass.core.SpringState
 import dev.liquidglass.core.dp
 import dev.liquidglass.core.dpPx
 import dev.liquidglass.core.glassHapticClick
+import dev.liquidglass.core.withAlpha
+import kotlin.math.hypot
 
 /**
  * `GlassInput` (Type) — matches `glass-input.tsx`:
@@ -58,6 +66,9 @@ class GlassInput @JvmOverloads constructor(
     var onTextChanged: ((String) -> Unit)? = null
 
     private val renderer = GlassRenderer()
+    private val restDrawParams = MutableGlassDrawParams()
+    private val pressHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val emptyDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val clearDrop = floatArrayOf(0f, 0f, 0f, 0f)
     private val dropSpring = SpringState(0f, 0f) // 0 = melted in, 1 = separated out
@@ -71,6 +82,11 @@ class GlassInput @JvmOverloads constructor(
     private var clearCx = 0f
     private var clearCy = 0f
     private var clearR = 0f
+    private var lastBodyRightX = 0f
+    private var pressedClear = false
+    private var pressedBody = false
+    private var downX = 0f
+    private var downY = 0f
 
     private val themeListener: () -> Unit = {
         applyColors()
@@ -199,26 +215,100 @@ class GlassInput @JvmOverloads constructor(
         }
     }
 
+    private fun isInsideClearDroplet(x: Float, y: Float, radiusMultiplier: Float): Boolean {
+        if (dropSpring.x <= 0.45f || clearR <= dp(8f)) return false
+        val hitR = clearR * radiusMultiplier
+        val dx = x - clearCx
+        val dy = y - clearCy
+        return dx * dx + dy * dy <= hitR * hitR
+    }
+
+    private fun focusInput() {
+        editText.requestFocus()
+        editText.setSelection(editText.text?.length ?: 0)
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        if (dropSpring.x > 0.45f && ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            val dx = ev.x - clearCx
-            val dy = ev.y - clearCy
-            if (dx * dx + dy * dy <= (clearR * 1.45f) * (clearR * 1.45f)) {
-                return true
-            }
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && isInsideClearDroplet(ev.x, ev.y, 1.45f)) {
+            pressedClear = true
+            pressedBody = false
+            downX = ev.x
+            downY = ev.y
+            return true
         }
         return super.onInterceptTouchEvent(ev)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (dropSpring.x > 0.45f && event.actionMasked == MotionEvent.ACTION_UP) {
-            val dx = event.x - clearCx
-            val dy = event.y - clearCy
-            if (dx * dx + dy * dy <= (clearR * 1.45f) * (clearR * 1.45f)) {
-                editText.setText("")
-                editText.requestFocus()
-                glassHapticClick()
-                return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (isInsideClearDroplet(event.x, event.y, 1.45f)) {
+                    pressedClear = true
+                    pressedBody = false
+                    downX = event.x
+                    downY = event.y
+                    invalidate()
+                    return true
+                }
+                val inset = dp(8f)
+                val bodyRight = if (lastBodyRightX > inset) lastBodyRightX else (width - inset)
+                if (event.x >= inset && event.x <= bodyRight && event.y >= inset && event.y <= height - inset) {
+                    pressedClear = false
+                    pressedBody = true
+                    downX = event.x
+                    downY = event.y
+                    return true
+                }
+                pressedClear = false
+                pressedBody = false
+                return super.onTouchEvent(event)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pressedClear) {
+                    if (!isInsideClearDroplet(event.x, event.y, 1.65f)) {
+                        pressedClear = false
+                        invalidate()
+                    }
+                    return true
+                }
+                if (pressedBody) {
+                    if (hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) > touchSlop) {
+                        pressedBody = false
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val wasClear = pressedClear
+                val wasBody = pressedBody
+                pressedClear = false
+                pressedBody = false
+                if (wasClear) {
+                    invalidate()
+                    if (isInsideClearDroplet(event.x, event.y, 1.65f)) {
+                        glassHapticClick()
+                        editText.setText("")
+                        focusInput()
+                    }
+                    return true
+                }
+                if (wasBody) {
+                    if (hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) <= touchSlop) {
+                        focusInput()
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                val hadPress = pressedClear || pressedBody
+                pressedClear = false
+                pressedBody = false
+                if (hadPress) {
+                    invalidate()
+                    return true
+                }
             }
         }
         return super.onTouchEvent(event)
@@ -242,6 +332,7 @@ class GlassInput @JvmOverloads constructor(
         val gap = dp(8f)
         val dropletR = fieldR * 0.88f
         val bodyW = (width - inset * 2f - (dropletR * 2f + gap) * sep.coerceAtLeast(0f)).coerceAtLeast(fieldH)
+        lastBodyRightX = inset + bodyW
         val bodyCx = inset + bodyW * 0.5f
         val bodyHx = bodyW * 0.5f
         val bodyHy = fieldR
@@ -254,34 +345,84 @@ class GlassInput @JvmOverloads constructor(
         clearDrop[2] = clearR
         clearDrop[3] = clearR
 
-        val pair = GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
-        renderer.drawMetaball(
-            canvas = canvas,
-            viewW = width.toFloat(),
-            viewH = height.toFloat(),
-            bodyCx = bodyCx,
-            bodyCy = cy,
-            bodyHx = bodyHx,
-            bodyHy = bodyHy,
-            bodyR = bodyHy,
-            drop1 = clearDrop,
-            drop2 = emptyDrop,
-            drop3 = emptyDrop,
-            smoothPx = dp(11f),
-            density = d,
-            surface = surface,
-            tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT,
-            tintMix = focusSpring.x * 0.06f,
-            pointerX = bodyCx,
-            pointerY = cy,
-            pointerStrength = focusSpring.x * 0.06f,
-            pair = pair
-        )
+        val pair = if (renderer.isUsingAgsl && canvas.isHardwareAccelerated) {
+            GlassBackdropLayout.findNearest(this)?.getBackdropPairFor(this)
+        } else {
+            null
+        }
+        val effectiveSurface = surface
+        val useFastRestPath = !animating && (effectiveSurface == GlassSurface.FROSTED || effectiveSurface == GlassSurface.HYBRID)
+        if (useFastRestPath) {
+            fun drawRestCapsule(cx: Float, cy: Float, hx: Float, hy: Float, rad: Float) {
+                if (hx <= 0.5f || hy <= 0.5f) return
+                restDrawParams.viewWidth = width.toFloat()
+                restDrawParams.viewHeight = height.toFloat()
+                restDrawParams.centerX = cx
+                restDrawParams.centerY = cy
+                restDrawParams.halfW = hx
+                restDrawParams.halfH = hy
+                restDrawParams.stretchX = 1f
+                restDrawParams.stretchY = 1f
+                restDrawParams.cornerRadius = rad
+                restDrawParams.density = d
+                restDrawParams.surface = effectiveSurface
+                restDrawParams.material = GlassMaterial.CLEAR
+                restDrawParams.tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT
+                restDrawParams.tintMix = focusSpring.x * 0.06f
+                restDrawParams.setOptics(GlassOptics.forSurface(effectiveSurface))
+                restDrawParams.palette = p
+                restDrawParams.pointerX = bodyCx
+                restDrawParams.pointerY = cy
+                restDrawParams.pointerRadius = maxOf(hx, hy) * 1.4f
+                restDrawParams.pointerStrength = focusSpring.x * 0.06f
+                restDrawParams.lightMix = 0f
+                restDrawParams.shadowOffset = 6f
+                restDrawParams.shadowSoft = 5f
+                restDrawParams.shadowOpacity = if (p.isDark) 0.10f else 0.025f
+                restDrawParams.backFallbackColor = null
+                restDrawParams.frostCover = 0f
+                restDrawParams.floating = false
+                restDrawParams.squircle = false
+                renderer.drawLens(canvas, restDrawParams, pair)
+            }
+            drawRestCapsule(bodyCx, cy, bodyHx, bodyHy, bodyHy)
+            if (clearR > 1f) {
+                val s = if (pressedClear) 0.92f else 1f
+                drawRestCapsule(clearCx, clearCy, clearR * s, clearR * s, clearR * s)
+            }
+        } else {
+            renderer.drawMetaball(
+                canvas = canvas,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                bodyCx = bodyCx,
+                bodyCy = cy,
+                bodyHx = bodyHx,
+                bodyHy = bodyHy,
+                bodyR = bodyHy,
+                drop1 = clearDrop,
+                drop2 = emptyDrop,
+                drop3 = emptyDrop,
+                smoothPx = dp(11f),
+                density = d,
+                surface = effectiveSurface,
+                tintColor = if (focusSpring.x > 0.02f) p.accent else Color.TRANSPARENT,
+                tintMix = focusSpring.x * 0.06f,
+                pointerX = bodyCx,
+                pointerY = cy,
+                pointerStrength = focusSpring.x * 0.06f,
+                pair = pair
+            )
+        }
 
         // Cross fades & scales in out of soft blur once droplet pinches off (`glass-input.tsx:311`)
         if (sepClamped > 0.35f) {
             val a = ((sepClamped - 0.35f) / 0.65f).coerceIn(0f, 1f)
-            val iconScale = 0.45f + 0.55f * a
+            if (pressedClear) {
+                pressHighlightPaint.color = withAlpha(if (p.isDark) Color.WHITE else Color.BLACK, if (p.isDark) 0.14f else 0.08f)
+                canvas.drawCircle(clearCx, clearCy, clearR * 0.92f, pressHighlightPaint)
+            }
+            val iconScale = (0.45f + 0.55f * a) * (if (pressedClear) 0.92f else 1f)
             val iconColor = (p.text and 0x00FFFFFF) or (((a * 195).toInt()) shl 24)
             GlassIcons.draw(canvas, GlassIconType.CLOSE, clearCx, clearCy, dp(15f) * iconScale, iconColor, dp(2f))
         }

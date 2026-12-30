@@ -42,6 +42,7 @@ import dev.liquidglass.components.GlassSwitch
 import dev.liquidglass.components.GlassTabBar
 import dev.liquidglass.components.GlassTabItem
 import dev.liquidglass.components.GlassTabs
+import dev.liquidglass.components.GlassThemeTransitionController
 import dev.liquidglass.components.GlassToaster
 import dev.liquidglass.core.GlassBackdropLayout
 import dev.liquidglass.core.GlassConfig
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var topScrim: View
     private lateinit var bottomScrim: View
     private lateinit var tabBar: GlassTabBar
+    private lateinit var themeTransition: GlassThemeTransitionController
 
     private var currentTab = 0
     private var gridToggleBtn: GlassButton? = null
@@ -201,6 +203,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         setContentView(backdropLayout)
+        themeTransition = GlassThemeTransitionController(this, backdropLayout)
         ViewCompat.setOnApplyWindowInsetsListener(backdropLayout) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             pageScroll.setPadding(glassDpPx(16f), bars.top + glassDpPx(14f), glassDpPx(16f), bars.bottom + glassDpPx(120f))
@@ -294,13 +297,15 @@ class MainActivity : AppCompatActivity() {
             cachedPages[i]?.visibility = if (i == idx) View.VISIBLE else View.GONE
         }
 
-        backdropLayout.markBackdropDirty()
         applySystemBars()
         updateBottomScrim()
         backdropCanvas.invalidate()
-        backdropLayout.post {
+        if (themeChanged) {
             backdropLayout.markBackdropDirty()
-            tabBar.invalidate()
+        } else {
+            backdropLayout.post {
+                backdropLayout.refreshFloatingBackdrops()
+            }
         }
     }
 
@@ -373,22 +378,19 @@ class MainActivity : AppCompatActivity() {
                     backdropLayout.markBackdropDirty()
                 }
             }, rowGapParams(8f))
-            controls.addView(GlassButton(this@MainActivity).apply {
+            val themeBtn = GlassButton(this@MainActivity).apply {
                 text = if (GlassConfig.isDark) "Light" else "Dark"
                 icon = if (GlassConfig.isDark) GlassIconType.SUN else GlassIconType.MOON
                 iconAtStart = true
                 buttonSize = GlassButtonSize.XS
                 shadowInsetDp = 4f
                 onClick = {
-                    GlassSweep.sweepPage(
-                        activity = this@MainActivity,
-                        direction = GlassSweepDirection.TOP_TO_BOTTOM
-                    ) {
-                        GlassConfig.setTheme(!GlassConfig.isDark, GlassConfig.defaultSurface)
+                    themeTransition.toggleDarkTheme(anchorView = this) {
                         renderPage()
                     }
                 }
-            })
+            }
+            controls.addView(themeBtn)
             addView(controls)
         }
     }
@@ -808,8 +810,7 @@ class MainActivity : AppCompatActivity() {
             tintMix = 0.88f
             customTextColor = Color.WHITE
             onClick = {
-                GlassSweep.sweepPage(this@MainActivity, GlassSweepDirection.TOP_TO_BOTTOM) {
-                    GlassConfig.setTheme(!GlassConfig.isDark, GlassConfig.defaultSurface)
+                themeTransition.toggleDarkTheme(direction = GlassSweepDirection.TOP_TO_BOTTOM) {
                     renderPage()
                 }
             }
