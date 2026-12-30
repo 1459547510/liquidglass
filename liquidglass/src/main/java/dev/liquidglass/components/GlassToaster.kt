@@ -273,10 +273,10 @@ private class GlassToastOverlay(
             // Exact `glass-toast.tsx:517`: toasts behind the front toast hide their content in a collapsed pile!
             card.setContentVisible(expanded || idx == 0)
             if (animate && !GlassConfig.isReducedMotion()) {
-                if (idx == 0 && card.translationY == 0f) {
-                    card.translationY = targetY - dp(14f)
-                    card.scaleX = 0.88f
-                    card.scaleY = 0.88f
+                if (card.translationY == 0f) {
+                    card.translationY = if (idx == 0) targetY - dp(14f) else targetY
+                    card.scaleX = if (idx == 0) 0.88f else targetScale
+                    card.scaleY = if (idx == 0) 0.88f else targetScale
                 }
                 card.animate()
                     .translationY(targetY)
